@@ -31,7 +31,7 @@ export const OOB_BACKENDS = ['hosted', 'self_hosted']
 
 let compiledValidator = null
 
-export function assertValidOobSession(value) {
+export function assertValidOobSession(value, { oobServerHost = null } = {}) {
   if (compiledValidator === null) {
     const ajv = new Ajv2020({ allErrors: true, strict: false })
     compiledValidator = ajv.compile(JSON.parse(readFileSync(SESSION_SCHEMA_URL, 'utf8')))
@@ -42,21 +42,21 @@ export function assertValidOobSession(value) {
       .join('; ')
     throw new Error(`oob session failed schema validation: ${detail}`)
   }
-  if (value.backend === 'hosted') assertHostedServerAllowed(value.server)
+  if (value.backend === 'hosted') assertHostedServerAllowed(value.server, { oobServerHost })
 }
 
 function sessionPath(bundlePath) {
   return join(bundlePath, SESSION_FILE)
 }
 
-async function loadSession(bundlePath) {
+async function loadSession(bundlePath, { oobServerHost = null } = {}) {
   const session = JSON.parse(await readFile(sessionPath(bundlePath), 'utf8'))
-  assertValidOobSession(session)
+  assertValidOobSession(session, { oobServerHost })
   return session
 }
 
-async function saveSession(bundlePath, session) {
-  assertValidOobSession(session)
+async function saveSession(bundlePath, session, { oobServerHost = null } = {}) {
+  assertValidOobSession(session, { oobServerHost })
   await writeFile(sessionPath(bundlePath), `${JSON.stringify(session, null, 2)}\n`, 'utf8')
 }
 
@@ -76,6 +76,7 @@ export async function openOobSession({
   bundlePath,
   backend,
   server,
+  oobServerHost = null,
   randomBytes = cryptoRandomBytes,
   now,
   fetchImpl = fetch,
@@ -86,7 +87,7 @@ export async function openOobSession({
   if (!(now instanceof Date) || Number.isNaN(now.getTime())) {
     throw new Error('now must be a valid Date')
   }
-  if (backend === 'hosted') assertHostedServerAllowed(server)
+  if (backend === 'hosted') assertHostedServerAllowed(server, { oobServerHost })
   const keys = generateSessionKeypair()
   const correlationId = createCorrelationId(randomBytes)
   const secret = randomUUID()
@@ -95,6 +96,7 @@ export async function openOobSession({
   if (backend === 'hosted') {
     await registerHostedSession({
       server,
+      oobServerHost,
       correlationId,
       secret,
       publicKeyBase64: keys.publicKeyBase64,
@@ -112,7 +114,7 @@ export async function openOobSession({
     created_at: now.toISOString(),
     ledger: createMintLedger(),
   }
-  await saveSession(bundlePath, session)
+  await saveSession(bundlePath, session, { oobServerHost })
   return session
 }
 
@@ -123,10 +125,11 @@ export async function mintOobPayload({
   insertionPoint = '',
   role = '',
   bugClass,
+  oobServerHost = null,
   randomBytes = cryptoRandomBytes,
   now,
 }) {
-  const session = await loadSession(bundlePath)
+  const session = await loadSession(bundlePath, { oobServerHost })
   const nonce = mintNonce(randomBytes)
   const host = buildPayloadHost({
     correlationId: session.correlation_id,
@@ -142,12 +145,12 @@ export async function mintOobPayload({
     bugClass,
     mintedAt: now.toISOString(),
   })
-  await saveSession(bundlePath, session)
+  await saveSession(bundlePath, session, { oobServerHost })
   return { host, nonce, url: `http://${host}/`, backend: session.backend }
 }
 
-export async function pollOobSession({ bundlePath, fetchImpl = fetch }) {
-  const session = await loadSession(bundlePath)
+export async function pollOobSession({ bundlePath, oobServerHost = null, fetchImpl = fetch }) {
+  const session = await loadSession(bundlePath, { oobServerHost })
   if (session.backend !== 'hosted') {
     throw new Error(
       'poll applies to the hosted backend; a self-hosted listener feeds ingestSelfHostedEvent directly',
@@ -155,6 +158,7 @@ export async function pollOobSession({ bundlePath, fetchImpl = fetch }) {
   }
   const raw = await pollHostedSession({
     server: session.server,
+    oobServerHost,
     correlationId: session.correlation_id,
     secret: session.secret,
     privateKey: session.private_key_pem,
@@ -207,8 +211,8 @@ export async function ingestSelfHostedEvent({ bundlePath, event, now }) {
   return result
 }
 
-export async function oobSessionStatus({ bundlePath }) {
-  const session = await loadSession(bundlePath)
+export async function oobSessionStatus({ bundlePath, oobServerHost = null }) {
+  const session = await loadSession(bundlePath, { oobServerHost })
   let observed = 0
   let matched = 0
   try {
@@ -233,11 +237,12 @@ export async function oobSessionStatus({ bundlePath }) {
   }
 }
 
-export async function closeOobSession({ bundlePath, fetchImpl = fetch }) {
-  const session = await loadSession(bundlePath)
+export async function closeOobSession({ bundlePath, oobServerHost = null, fetchImpl = fetch }) {
+  const session = await loadSession(bundlePath, { oobServerHost })
   if (session.backend !== 'hosted') return { deregistered: false, backend: session.backend }
   await deregisterHostedSession({
     server: session.server,
+    oobServerHost,
     correlationId: session.correlation_id,
     secret: session.secret,
     fetchImpl,

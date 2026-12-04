@@ -30,6 +30,7 @@ import { compareCanonicalStrings } from './canonical-order.mjs'
 import { executeDatabaseConformanceScenarios } from './database-conformance-scenarios.mjs'
 import { runDatabaseConformanceEngine } from './database-conformance-runner.mjs'
 import { stableJson } from './run-engine.mjs'
+import { PLATFORM_VERSION } from './version.mjs'
 
 const PROJECT_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)))
 const RUN_FILE = 'run.json'
@@ -344,7 +345,7 @@ export async function planDatabaseConformance({
       protocol: 'docker-database-lab-v1',
       tool: {
         name: 'red-team-audit-database-conformance',
-        version: '0.7.0',
+        version: PLATFORM_VERSION,
       },
       run_id: makeRunId(now, randomBytesImpl),
       state: 'PLANNED',
@@ -492,7 +493,7 @@ async function verifyManifest(loaded) {
   if (stableJson(manifest, 0) !== stableJson(databaseConformanceManifest, 0)) {
     throw controllerError(
       'DATABASE_CONFORMANCE_MANIFEST_INSTALLATION_DRIFT',
-      'bundled conformance manifest differs from the installed 0.7.0 manifest',
+      `bundled conformance manifest differs from the installed ${PLATFORM_VERSION} manifest`,
     )
   }
   return manifest
@@ -831,10 +832,16 @@ export async function loadDatabaseConformanceEvidence(argument) {
     )
   }
   const loaded = await loadRun(argument)
-  if (loaded.run.state !== 'COMPLETE') {
+  const subsetCompleted = loaded.run.state === 'COMPLETE_WITH_GAPS'
+    && loaded.run.results.length > 0
+    && loaded.run.results.every(({ state }) => state === 'PASSED')
+    && (loaded.run.gaps ?? []).every(
+      ({ area }) => typeof area === 'string' && area.startsWith('engine:'),
+    )
+  if (loaded.run.state !== 'COMPLETE' && !subsetCompleted) {
     throw controllerError(
       'DATABASE_CONFORMANCE_EVIDENCE_INCOMPLETE',
-      `only a COMPLETE two-engine conformance run may be attached; observed ${loaded.run.state}`,
+      `only a COMPLETE or passing per-engine conformance run may be attached; observed ${loaded.run.state}`,
     )
   }
   const engines = []

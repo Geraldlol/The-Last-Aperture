@@ -25,9 +25,11 @@ function referenceCitations() {
 // *required* them would fail on every clone and would pressure someone into
 // committing the residue to make it green, which is the one outcome the ignore
 // rule exists to prevent.
-const REFERENCES_SKIP = existsSync('references')
+const REFERENCES_PRESENT = existsSync('references/web-and-api.md')
+  && !readFileSync('references/web-and-api.md').includes(0)
+const REFERENCES_SKIP = REFERENCES_PRESENT
   ? false
-  : 'references/ is gitignored by design (unscrubbed residue) and absent from '
+  : 'references/ is gitignored by design (absent or zero-wiped on disk) in '
     + 'this checkout; ledger provenance into it cannot be verified here'
 
 test('the ledger cites the pre-migration corpus, whether or not it is present', () => {

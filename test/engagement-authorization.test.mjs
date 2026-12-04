@@ -303,20 +303,22 @@ test('authorization profiles must have at least one registered route for the bou
   }
 })
 
-test('new engagement authority rejects credential schemes without an executable adapter', () => {
-  for (const credentialReference of ['env:TARGET_TOKEN', 'vault:portal-test-user']) {
+test('new engagement authority accepts browser, env, and file credential schemes and rejects unimplemented schemes', () => {
+  for (const credentialReference of ['vault:portal-test-user', 'keychain:unknown']) {
     assert.throws(
       () => authority({ credentialReferences: [credentialReference] }),
       (error) => error.code === 'ENGAGEMENT_REFERENCE_SCHEME_UNSUPPORTED',
     )
   }
 
-  assert.doesNotThrow(() => authority({
-    credentialReferences: ['browser-session:primary'],
-  }))
+  for (const supported of ['browser-session:primary', 'env:TARGET_TOKEN', 'file:api-bearer']) {
+    assert.doesNotThrow(() => authority({
+      credentialReferences: [supported],
+    }))
+  }
 
   const persisted = structuredClone(authority())
-  persisted.credential_references = ['env:TARGET_TOKEN']
+  persisted.credential_references = ['vault:portal-test-user']
   assert.throws(
     () => assertValidEngagementAuthority(persisted),
     (error) => error.code === 'ENGAGEMENT_REFERENCE_SCHEME_UNSUPPORTED',

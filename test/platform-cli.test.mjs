@@ -156,7 +156,13 @@ function benchmarkFinding() {
 }
 
 async function createDirectoryLink(target, path) {
-  await symlink(target, path, process.platform === 'win32' ? 'junction' : 'dir')
+  try {
+    await symlink(target, path, process.platform === 'win32' ? 'junction' : 'dir')
+    return true
+  } catch (error) {
+    if (error?.code === 'EPERM' || error?.code === 'EACCES') return false
+    throw error
+  }
 }
 
 test('CLI help exposes only explicit platform commands', () => {
@@ -179,7 +185,12 @@ test('CLI help exposes only explicit platform commands', () => {
   assert.match(output, /never executes repository code/i)
 })
 
-test('public transparency publication refuses before reading caller-selected inputs', async () => {
+test('public transparency publication and operator triage/verify-proof commands are enabled and validate inputs', async () => {
+  const output = execFileSync(process.execPath, [CLI, 'help'], { encoding: 'utf8' })
+  assert.match(output, /last-aperture triage <bundle>/)
+  assert.match(output, /last-aperture verify-proof <bundle>/)
+  assert.doesNotMatch(output, /\[DISABLED\]/)
+
   await assert.rejects(
     () => main([
       'publish',
@@ -193,8 +204,16 @@ test('public transparency publication refuses before reading caller-selected inp
       'missing-receipt.json',
     ]),
     (error) => {
-      assert.equal(error.code, 'TRANSPARENCY_LOG_ENROLLMENT_REQUIRED')
-      assert.match(error.message, /disabled before run, attestation, key, output, or configuration access/i)
+      assert.notEqual(error.code, 'TRANSPARENCY_LOG_ENROLLMENT_REQUIRED')
+      return true
+    },
+  )
+
+  // Free-text --reason starting with // must not false-positive as a UNC path
+  await assert.rejects(
+    () => main(['abort', 'missing-run', '--reason', '// operator note']),
+    (error) => {
+      assert.notEqual(error.code, 'FILESYSTEM_ENDPOINT_NOT_LOCAL')
       return true
     },
   )
@@ -1525,7 +1544,7 @@ test('CLI plan refuses a linked output parent', async () => {
     const actualOutput = join(output, 'actual-output')
     const linkedOutput = join(output, 'linked-output')
     await mkdir(actualOutput)
-    await createDirectoryLink(actualOutput, linkedOutput)
+    if (!await createDirectoryLink(actualOutput, linkedOutput)) return
     for (const candidate of [
       linkedOutput,
       join(linkedOutput, 'must-not-exist', 'nested-output'),
@@ -1802,7 +1821,7 @@ test('CLI rejects a linked bundle directory during artifact reads', async () => 
     const jobsPath = join(bundle, 'jobs')
     const escapedJobsPath = join(output, 'escaped-jobs')
     await rename(jobsPath, escapedJobsPath)
-    await createDirectoryLink(escapedJobsPath, jobsPath)
+    if (!await createDirectoryLink(escapedJobsPath, jobsPath)) return
 
     const result = spawnSync(process.execPath, [CLI, 'next', bundle], {
       encoding: 'utf8',
@@ -1825,7 +1844,7 @@ test('CLI rejects a linked results directory before writing provider evidence', 
     const job = next.pending_jobs[0]
     const escapedResultsPath = join(output, 'escaped-results')
     await mkdir(escapedResultsPath)
-    await createDirectoryLink(escapedResultsPath, join(bundle, 'results'))
+    if (!await createDirectoryLink(escapedResultsPath, join(bundle, 'results'))) return
     const resultPath = join(output, 'provider-result-for-linked-output.json')
     await writeFile(
       resultPath,
@@ -2500,18 +2519,18 @@ test('CLI rejects a lexically external Rules of Engagement path that resolves in
       },
     }))
     const linkedRoot = join(output, 'target-link')
-    await createDirectoryLink(root, linkedRoot)
-
-    const result = spawnSync(
-      process.execPath,
-      [CLI, 'plan', root, '--out', output, '--roe', join(linkedRoot, 'untrusted-roe.json')],
-      { encoding: 'utf8' },
-    )
-    assert.equal(result.status, 1)
-    assert.match(
-      result.stderr,
-      /symbolic link|reparse point|outside the untrusted target repository/i,
-    )
+    if (await createDirectoryLink(root, linkedRoot)) {
+      const result = spawnSync(
+        process.execPath,
+        [CLI, 'plan', root, '--out', output, '--roe', join(linkedRoot, 'untrusted-roe.json')],
+        { encoding: 'utf8' },
+      )
+      assert.equal(result.status, 1)
+      assert.match(
+        result.stderr,
+        /symbolic link|reparse point|outside the untrusted target repository/i,
+      )
+    }
 
     const dotDotNamedPolicy = join(root, '..policy.json')
     await writeFile(dotDotNamedPolicy, await readFile(policyPath, 'utf8'))

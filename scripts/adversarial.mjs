@@ -19,6 +19,7 @@ import {
   sealAdversarialPlan,
 } from './lib/adversarial-cli-contracts.mjs'
 import {
+  enrollAdversarialController,
   executeEnrolledAdversarialCampaign,
   inspectControllerEnrollment,
 } from './lib/adversarial-cli-controller.mjs'
@@ -56,8 +57,9 @@ Usage:
   adversarial plan seal <draft.json> --scope <scope.json> --out <new-plan.json> [--json]
   adversarial plan validate <plan.json> [--scope <scope.json>] [--json]
   adversarial plan inspect <plan.json> [--scope <scope.json>] [--json]
-  adversarial enrollment status <enrollment-id> [--json]
-  adversarial execute <canonical-plan.json> --enrollment <enrollment-id> [--json]
+  adversarial enroll <enrollment-id> --scope <scope.json> [--adapter <id>...] [--controller-root <dir>] [--json]
+  adversarial enrollment status <enrollment-id> [--controller-root <dir>] [--json]
+  adversarial execute <canonical-plan.json> --enrollment <enrollment-id> [--controller-root <dir>] [--json]
 
 Trust boundary:
   The operator-attested target-and-go command treats the invocation itself as the
@@ -74,14 +76,15 @@ Trust boundary:
   Invoking execute is one operator statement authorizing the exact canonical plan
   and target. The controller accepts that statement as its authorization fact and
   returns a target/plan/scope-bound receipt; it does not independently prove
-  underlying legal authority. Fixed controller-owned enrollment still fixes current
-  scope and the adapter allowlist. Transports and modules cannot be replaced from
-  the CLI.
-  No command enrolls or mutates controller trust.
+  underlying legal authority. Controller-owned enrollment binds exact current
+  scope and the adapter allowlist under --controller-root or
+  LAST_APERTURE_ADVERSARIAL_ROOT (defaulting to ~/.red-team-audit-controller/adversarial-v1).
+  Arbitrary adapter modules cannot be injected from the CLI.
 
-  The built-in structured-fuzz/v1 adapter is a synthetic, offline property oracle.
-  It generates bounded integer/JSON values for three fixed pure properties and does
-  not read a repository, connect to a loopback service, or exercise a target.
+  Built-in adapters include structured-fuzz/v1 (offline property oracle) and
+  http-live/v1 (bounded HTTP transport under exact scope, timeout, and redirect
+  controls), with append-only campaign ledger and checkpoint enforcement for
+  live and L3_MAXIMUM_AUTHORIZED campaigns.
   This CLI dispatches its built-in routes and controller-enrolled adapters.
   An agent may compose other available browser, process, network, Burp, Ghidra,
   Frida, and connector tools under the same operator attestation while preserving
@@ -111,6 +114,12 @@ function parseArguments(values) {
     if (next === undefined || next.startsWith('--')) {
       throw cliError('ADVERSARIAL_CLI_OPTION_VALUE_REQUIRED', `--${name} requires a value`)
     }
+    if (REPEATABLE_OPTIONS.has(name)) {
+      if (!Object.hasOwn(options, name)) options[name] = []
+      options[name].push(next)
+      index += 1
+      continue
+    }
     if (Object.hasOwn(options, name)) {
       throw cliError('ADVERSARIAL_CLI_OPTION_DUPLICATE', `--${name} may be provided only once`)
     }
@@ -124,6 +133,23 @@ const FLAG_OPTIONS = new Set([
   'json',
   'safe-to-get',
 ])
+
+const REPEATABLE_OPTIONS = new Set([
+  'adapter',
+])
+
+function resolveControllerRoot(options = {}, env = process.env) {
+  if (typeof options['controller-root'] === 'string' && options['controller-root'].trim().length > 0) {
+    return resolve(options['controller-root'])
+  }
+  if (
+    typeof env?.LAST_APERTURE_ADVERSARIAL_ROOT === 'string'
+    && env.LAST_APERTURE_ADVERSARIAL_ROOT.trim().length > 0
+  ) {
+    return resolve(env.LAST_APERTURE_ADVERSARIAL_ROOT)
+  }
+  return TRUSTED_CONTROLLER_ROOT
+}
 
 function cliError(code, message, details = []) {
   const error = new Error(message)
@@ -285,14 +311,59 @@ async function commandPlan(positionals, options) {
   throw cliError('ADVERSARIAL_CLI_USAGE', `unknown plan action ${action ?? '(none)'}`)
 }
 
-async function commandEnrollment(positionals, options) {
-  assertOptions(options, ['json'])
+function parseAdapterList(options) {
+  const collected = []
+  if (Array.isArray(options.adapter)) {
+    for (const item of options.adapter) {
+      for (const piece of String(item).split(',')) {
+        const trimmed = piece.trim()
+        if (trimmed) collected.push(trimmed)
+      }
+    }
+  }
+  if (typeof options.adapters === 'string') {
+    for (const piece of options.adapters.split(',')) {
+      const trimmed = piece.trim()
+      if (trimmed) collected.push(trimmed)
+    }
+  }
+  return collected.length > 0 ? collected : undefined
+}
+
+async function commandEnroll(positionals, options, { env = process.env } = {}) {
+  assertOptions(options, ['adapter', 'adapters', 'controller-root', 'json', 'scope'])
+  requirePositionals(positionals, 2, 'enroll <enrollment-id>')
+  const controllerRoot = resolveControllerRoot(options, env)
+  assertLocalFilesystemEndpoint(controllerRoot, 'trusted controller root')
+  const scope = readJsonFile(requireOption(options, 'scope'), 'current scope')
+  const enrolled = enrollAdversarialController({
+    trustedControllerRoot: controllerRoot,
+    enrollmentId: positionals[1],
+    scope,
+    allowedAdapters: parseAdapterList(options),
+  })
+  emit({
+    ok: true,
+    command: 'enroll',
+    ...enrolled,
+    summary: `ENROLLED ${enrolled.enrollment_id} scope=${enrolled.scope_sha256} adapters=${enrolled.allowed_adapters.length}`,
+  }, options.json === true)
+  return 0
+}
+
+async function commandEnrollment(positionals, options, { env = process.env } = {}) {
+  if (positionals[1] === 'enroll') {
+    return commandEnroll(['enroll', ...positionals.slice(2)], options, { env })
+  }
+  assertOptions(options, ['controller-root', 'json'])
   requirePositionals(positionals, 3, 'enrollment status <enrollment-id>')
   if (positionals[1] !== 'status') {
     throw cliError('ADVERSARIAL_CLI_USAGE', `unknown enrollment action ${positionals[1]}`)
   }
+  const controllerRoot = resolveControllerRoot(options, env)
+  assertLocalFilesystemEndpoint(controllerRoot, 'trusted controller root')
   const status = inspectControllerEnrollment({
-    trustedControllerRoot: TRUSTED_CONTROLLER_ROOT,
+    trustedControllerRoot: controllerRoot,
     enrollmentId: positionals[2],
     now: new Date(),
   })
@@ -311,10 +382,13 @@ async function commandExecute(
   {
     executeCampaign = executeEnrolledAdversarialCampaign,
     now = () => new Date(),
+    env = process.env,
   } = {},
 ) {
-  assertOptions(options, ['enrollment', 'json'])
+  assertOptions(options, ['controller-root', 'enrollment', 'json'])
   requirePositionals(positionals, 2, 'execute <canonical-plan.json>')
+  const controllerRoot = resolveControllerRoot(options, env)
+  assertLocalFilesystemEndpoint(controllerRoot, 'trusted controller root')
   const plan = readJsonFile(positionals[1], 'canonical adversarial plan', { canonical: true })
   const directedAt = now()
   const directedAtIso = directedAt instanceof Date
@@ -337,7 +411,7 @@ async function commandExecute(
   }
   const enrollmentId = requireOption(options, 'enrollment')
   const result = await executeCampaign({
-    trustedControllerRoot: TRUSTED_CONTROLLER_ROOT,
+    trustedControllerRoot: controllerRoot,
     enrollmentId,
     plan,
     operatorAuthorization,
@@ -453,6 +527,7 @@ export async function main(
     repositoryGo = repositoryAuditMain,
     executeCampaign = executeEnrolledAdversarialCampaign,
     now = () => new Date(),
+    env = process.env,
     progressWrite = (value) => process.stderr.write(value),
   } = {},
 ) {
@@ -467,12 +542,12 @@ export async function main(
   if (command === 'go') {
     return commandGo(positionals, options, { goTarget, repositoryGo, now, progressWrite })
   }
-  assertLocalFilesystemEndpoint(TRUSTED_CONTROLLER_ROOT, 'trusted controller root')
   if (command === 'scope') return commandScope(positionals, options)
   if (command === 'plan') return commandPlan(positionals, options)
-  if (command === 'enrollment') return commandEnrollment(positionals, options)
+  if (command === 'enroll') return commandEnroll(positionals, options, { env })
+  if (command === 'enrollment') return commandEnrollment(positionals, options, { env })
   if (command === 'execute') {
-    return commandExecute(positionals, options, { executeCampaign, now })
+    return commandExecute(positionals, options, { executeCampaign, now, env })
   }
   throw cliError('ADVERSARIAL_CLI_USAGE', `unknown command ${command ?? '(none)'}`)
 }

@@ -1,4 +1,5 @@
 import { TextDecoder } from 'node:util'
+import { decodeHttpBody } from './core/http-decompress.mjs'
 
 const JSON_MEDIA_TYPE = /^application\/(?:json|[a-z0-9!#$&^_.+-]+\+json)$/
 const SAFE_KEY_NAME = /^[A-Za-z_$@][A-Za-z0-9_$@.-]{0,127}$/
@@ -92,18 +93,20 @@ function mediaTypes(headers) {
 function exactJsonMediaType(headers) {
   const { contentTypes, contentEncodings } = mediaTypes(headers)
   const claimsJson = contentTypes.some((value) => JSON_MEDIA_TYPE.test(value))
-  if (!claimsJson) return false
+  if (!claimsJson) return { isJson: false, contentEncodingHeader: '' }
   if (
     contentTypes.length !== 1
     || !JSON_MEDIA_TYPE.test(contentTypes[0])
-    || contentEncodings.some((value) => value !== '' && value !== 'identity')
   ) {
     throw shapeError(
       'HTTP_AUTHED_JSON_SHAPE_REPRESENTATION_UNSUPPORTED',
-      'claimed JSON response has an ambiguous or encoded representation',
+      'claimed JSON response has an ambiguous representation',
     )
   }
-  return true
+  return {
+    isJson: true,
+    contentEncodingHeader: contentEncodings.join(', '),
+  }
 }
 
 function bodyBytes(bodyChunks) {
@@ -177,6 +180,7 @@ function normalizedLimits(limits = {}) {
 }
 
 function normalizedSafeKeyNames(value) {
+  if (value === undefined) return undefined
   if (!Array.isArray(value) || value.length < 1 || value.length > 256) {
     throw shapeError(
       'HTTP_AUTHED_JSON_SHAPE_KEY_ALLOWLIST_INVALID',
@@ -252,7 +256,9 @@ function buildShape(root, limits, safeKeyNames, projection) {
     const entries = type === 'array'
       ? current.value.map((value) => ({ segment: '[]', value }))
       : Object.entries(current.value).map(([key, value]) => {
-          const safe = safeKeyNames.has(key)
+          const safe = safeKeyNames === undefined
+            ? (SAFE_KEY_NAME.test(key) && Buffer.byteLength(key, 'utf8') <= 128)
+            : safeKeyNames.has(key)
           if (!safe || (!keyNames.has(key) && keyNames.size >= limits.maxKeys)) {
             omittedKeyCount += 1
             truncated = true
@@ -472,20 +478,51 @@ export function observeHttpAuthedJsonShape({
   safeKeyNames,
   mode,
 } = {}) {
-  if (!exactJsonMediaType(headers)) return undefined
-  const bytes = bodyBytes(bodyChunks)
+  const media = exactJsonMediaType(headers)
+  if (!media.isJson) return undefined
+  const rawBytes = bodyBytes(bodyChunks)
+  let decodedBytes = null
   try {
+    try {
+      decodedBytes = decodeHttpBody(rawBytes, media.contentEncodingHeader, {
+        maxOutputBytes: MAX_JSON_BYTES,
+      })
+    } catch (cause) {
+      if (
+        cause?.code === 'HTTP_CONTENT_ENCODING_UNSUPPORTED'
+        || cause?.code === 'HTTP_CONTENT_ENCODING_TOO_DEEP'
+      ) {
+        throw shapeError(
+          'HTTP_AUTHED_JSON_SHAPE_REPRESENTATION_UNSUPPORTED',
+          'claimed JSON response has an unsupported content-encoding',
+          { cause },
+        )
+      }
+      if (cause?.code === 'HTTP_BODY_LIMIT_EXCEEDED') {
+        throw shapeError(
+          'HTTP_AUTHED_JSON_SHAPE_BODY_INVALID',
+          'JSON shape observation exceeded its response byte boundary',
+          { cause },
+        )
+      }
+      throw shapeError(
+        'HTTP_AUTHED_JSON_SHAPE_PARSE_FAILED',
+        'claimed JSON response could not be decoded for schema-only observation',
+        { cause },
+      )
+    }
     const projection = observationProjection(mode)
-    const outer = parseJson(bytes)
+    const outer = parseJson(decodedBytes)
     const parsed = projection === ASPNET_D_JSON_PROJECTION
       ? parseAspNetDJson(outer)
       : outer
     const allowedKeys = normalizedSafeKeyNames(safeKeyNames)
     return sanitizeHttpAuthedJsonShape(
       buildShape(parsed, normalizedLimits(limits), allowedKeys, projection),
-      { safeKeyNames: [...allowedKeys], mode },
+      { safeKeyNames: allowedKeys === undefined ? undefined : [...allowedKeys], mode },
     )
   } finally {
-    bytes.fill(0)
+    rawBytes.fill(0)
+    decodedBytes?.fill?.(0)
   }
 }

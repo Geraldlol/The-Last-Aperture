@@ -167,17 +167,22 @@ function scopeSemanticErrors(scope) {
       } catch {
         url = null
       }
+      const host = url ? url.hostname.toLowerCase() : ''
+      const octets = host.split('.')
+      const isIpv4Loopback = octets.length === 4
+        && octets.every((octet) => /^\d{1,3}$/.test(octet) && Number(octet) <= 255)
+        && Number(octets[0]) === 127
       if (
         !url
         || !['http:', 'https:'].includes(url.protocol)
-        || !['127.0.0.1', '[::1]'].includes(url.hostname)
+        || !(isIpv4Loopback || host === '[::1]' || host === 'localhost')
         || url.username !== ''
         || url.password !== ''
       ) {
         errors.push({
           code: 'SCOPE_LOCAL_SERVICE_LOCATOR_INVALID',
           instancePath: `/targets/${index}/locator`,
-          message: 'local-service targets require a literal loopback HTTP(S) locator without credentials',
+          message: 'local-service targets require a loopback or localhost HTTP(S) locator without credentials',
         })
       }
     }

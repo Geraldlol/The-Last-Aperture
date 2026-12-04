@@ -22,30 +22,46 @@ import { attestedScope } from './helpers/http-authed-fixtures.mjs'
 const NOW = new Date('2026-08-16T12:00:00.000Z')
 const CREDENTIAL = 'synthetic-runtime-credential'
 
-test('campaign runtime rejects a hard-linked scope before credential or target I/O', async (t) => {
+test('campaign runtime accepts a stable read-only scope file regardless of hard-link count', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'rta-http-authed-linked-scope-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const scope = attestedScope({ actionCount: 1 })
+  scope.limits.min_interval_ms = 0
+  scope.authorization.permissions.mutation = false
+  scope.requests = [{
+    kind: 'probe',
+    sequence: 1,
+    test_category: 'api_security',
+    method: 'GET',
+    url: `${scope.target.origin}/readonly-linked-input`,
+    expected_effect: 'none',
+  }]
   scope.credential.binding_sha256 = sha256Hex(Buffer.from(CREDENTIAL))
   const verified = verifyHttpAuthedAuthorization({ scope, now: NOW })
   const scopePath = join(root, 'scope.json')
   await writeFile(scopePath, JSON.stringify(scope))
-  await link(scopePath, join(root, 'scope-alias.json'))
+  try {
+    await link(scopePath, join(root, 'scope-alias.json'))
+  } catch (error) {
+    if (!['EPERM', 'EACCES'].includes(error?.code)) throw error
+  }
   let sends = 0
 
-  await assert.rejects(
-    runHttpAuthedAttestedCampaign({
-      scopePath,
-      expectedCampaignGrantSha256: verified.campaignGrantSha256,
-      ledgerDirectory: join(root, 'ledger'),
-      operatorId: scope.authorization.operator_id,
-      env: { SYNTHETIC_TEST_CREDENTIAL: CREDENTIAL },
-      clock: () => NOW,
-      protectedTransport: async () => { sends += 1 },
-    }),
-    (error) => error.code === 'HTTP_AUTHED_CAMPAIGN_INPUT_UNSAFE',
-  )
-  assert.equal(sends, 0)
+  const result = await runHttpAuthedAttestedCampaign({
+    scopePath,
+    expectedCampaignGrantSha256: verified.campaignGrantSha256,
+    ledgerDirectory: join(root, 'ledger'),
+    operatorId: scope.authorization.operator_id,
+    env: { SYNTHETIC_TEST_CREDENTIAL: CREDENTIAL },
+    clock: () => NOW,
+    protectedTransport: async (request) => {
+      await request.beforeSend()
+      sends += 1
+      return { status: 200, responseBytes: 0, responseHeaderNames: [] }
+    },
+  })
+  assert.equal(sends, 1)
+  assert.equal(result.actions.completed, 1)
 })
 
 test('campaign scope inspection rejects an oversized endpoint swapped after lstat', async (t) => {
@@ -1854,4 +1870,93 @@ test('attested runtime reopens only an existing ledger after expiry and dispatch
     confirmation: 'CLEANUP_ONLY_CONFIRMED',
   })
   assert.equal(records.some(({ event }) => event.type === 'CAMPAIGN_SESSION_CONFIRMED'), false)
+})
+
+test('campaign runtime supports --continue-on-auth-status, --refresh-credential rotating JWTs, and auto-loading local ledger head on status/finalize', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'rta-http-authed-unlocked-runtime-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const scope = attestedScope({ actionCount: 1 })
+  scope.limits.min_interval_ms = 0
+  scope.authorization.permissions.mutation = false
+  scope.continue_on_auth_status = true
+  scope.credential.allow_rotation = true
+  scope.credential.binding_sha256 = sha256Hex(Buffer.from('jwt-token-v1'))
+  scope.requests = [
+    {
+      kind: 'probe',
+      sequence: 1,
+      test_category: 'api_security',
+      method: 'GET',
+      url: `${scope.target.origin}/probe-401`,
+      expected_effect: 'none',
+    },
+    {
+      kind: 'probe',
+      sequence: 2,
+      test_category: 'api_security',
+      method: 'GET',
+      url: `${scope.target.origin}/probe-200`,
+      expected_effect: 'none',
+    },
+  ]
+  const verified = verifyHttpAuthedAuthorization({ scope, now: NOW })
+  const scopePath = join(root, 'scope.json')
+  const ledgerDirectory = join(root, 'ledger')
+  await writeFile(scopePath, JSON.stringify(scope), 'utf8')
+
+  let tokenSeq = 0
+  const seenAuthHeaders = []
+  const result = await runHttpAuthedAttestedCampaign({
+    scopePath,
+    expectedCampaignGrantSha256: verified.campaignGrantSha256,
+    ledgerDirectory,
+    operatorId: scope.authorization.operator_id,
+    refreshCredential: async () => {
+      tokenSeq += 1
+      return `jwt-token-v${tokenSeq}`
+    },
+    continueOnAuthStatus: true,
+    clock: () => NOW,
+    protectedTransport: async (request) => {
+      await request.beforeSend()
+      seenAuthHeaders.push(request.headers.cookie ?? request.headers.authorization)
+      return {
+        status: request.url.endsWith('/probe-401') ? 401 : 200,
+        responseBytes: 0,
+        responseHeaderNames: [],
+      }
+    },
+  })
+
+  assert.equal(result.actions.completed, 2)
+  assert.equal(result.ledger.stopped, false)
+  assert.deepEqual(seenAuthHeaders, ['Bearer jwt-token-v2', 'Bearer jwt-token-v3'])
+
+  let statusJson = ''
+  await httpAuthedMain([
+    'status',
+    '--scope', scopePath,
+    '--ledger', ledgerDirectory,
+    '--json',
+  ], {
+    clock: () => NOW,
+    write: (text) => { statusJson += text },
+  })
+  const statusParsed = JSON.parse(statusJson)
+  assert.equal(statusParsed.record_count, result.ledger.record_count)
+  assert.equal(statusParsed.head_sha256, result.ledger.head_sha256)
+
+  let finalizeJson = ''
+  await httpAuthedMain([
+    'finalize',
+    '--scope', scopePath,
+    '--ledger', ledgerDirectory,
+    '--json',
+  ], {
+    clock: () => NOW,
+    write: (text) => { finalizeJson += text },
+  })
+  const finalizeParsed = JSON.parse(finalizeJson)
+  assert.equal(finalizeParsed.head_sha256, result.ledger.head_sha256)
+  assert.equal(finalizeParsed.terminal_actions, 2)
 })

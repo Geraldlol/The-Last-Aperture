@@ -49,9 +49,30 @@ test('verified reconnaissance becomes value-free HTTP_RECON session evidence', a
   assert.equal(evidence.entries[0].request.path_template, '/app/users/{integer}')
   assert.deepEqual(evidence.entries[0].response.header_names, ['content-type', 'location'])
   assert.equal(evidence.entries[0].response.redirect, null, 'header values are not propagated')
+  assert.equal(evidence.entries[0].response.body.content_type, 'application/json')
+  assert.equal(evidence.entries[0].response.body.format, 'JSON')
   assert.equal(evidence.entries[0].response.body.byte_bucket, 'LE_1_KIB')
   assert.equal(evidence.entries[0].response.body.shape_status, 'NOT_OBSERVED')
   assert.deepEqual(evidence.gaps.map(({ code }) => code), ['HTTP_RECON_METADATA_ONLY'])
+})
+
+test('reconnaissance preserves case-insensitive Content-Type mimeType while redacting header values', async () => {
+  const evidence = await importReconObservation({
+    observed_at: '2026-09-12T12:00:00.000Z',
+    method: 'GET',
+    url: 'https://target.example/app/users/123',
+    status_code: 200,
+    response_headers: [
+      { name: 'Content-Type', value: 'application/problem+json; charset=utf-8' },
+      { name: 'X-Secret-Header', value: 'top-secret-token' },
+    ],
+    body: { size: 64, truncated: false, digest_scope: 'complete' },
+    timing_ms: { total_ms: 8.1 },
+  })
+
+  assert.equal(evidence.entries[0].response.body.content_type, 'application/problem+json')
+  assert.equal(evidence.entries[0].response.body.format, 'JSON')
+  assert.equal(JSON.stringify(evidence).includes('top-secret-token'), false)
 })
 
 test('stop-condition truncated reconnaissance keeps response size unknown', async () => {

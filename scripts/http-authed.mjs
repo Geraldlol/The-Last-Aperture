@@ -7,12 +7,17 @@ import { TextDecoder } from 'node:util'
 
 import {
   httpAuthedAuthorizationEvidence,
+  readAndVerifyHistoricalHttpAuthedAuthorization,
   readAndVerifyHttpAuthedAuthorization,
 } from './lib/http-authed-contracts.mjs'
 import {
   runHttpAuthedAttestedCampaign,
 } from './lib/http-authed-campaign-runtime.mjs'
-import { requestHttpAuthedCampaignStop } from './lib/http-authed-campaign-ledger.mjs'
+import {
+  openHttpAuthedCampaignLedger,
+  readHttpAuthedCampaignProjection,
+  requestHttpAuthedCampaignStop,
+} from './lib/http-authed-campaign-ledger.mjs'
 import {
   HTTP_AUTHED_STDIN_CREDENTIAL_REF,
   readHttpAuthedCredentialFromStdin,
@@ -36,9 +41,11 @@ import {
 const HELP = `last-aperture authenticated HTTP campaigns ${PLATFORM_VERSION}
 
 Usage:
-  http-authed plan-attested --scope <absolute-new-scope.json> --engagement-id <id> --authorization-id <id> --operator-id <id> --authorized-by <declared-authorizer> --authorization-reference <reference> --not-before <timestamp> --not-after <timestamp> [--cleanup-not-after <timestamp>] --target-origin <https-origin> --environment <production|non_production> --data-class <phi|non_phi|unknown> --ownership <operator_owned|third_party_owned> ((--credential-env <ENV_NAME>|--credential-stdin) --credential-kind <bearer|cookie>|--credential-browser --browser-extension-id <id> [--page-session-adapter <absolute-adapter.json>]) --path-prefix <prefix> --method <METHOD> --test-category <category> (--seed-url <https-url>|--requests <absolute-requests.json>) [--enable-discovery] [--observe-json-shape [--json-shape-aspnet-d] --json-shape-key <safe-key> [--json-shape-max-depth <1-4>]] [--json]
+  http-authed plan-attested --scope <absolute-new-scope.json> --engagement-id <id> --authorization-id <id> --operator-id <id> --authorized-by <declared-authorizer> --authorization-reference <reference> --not-before <timestamp> --not-after <timestamp> [--cleanup-not-after <timestamp>] --target-origin <https-origin> --environment <production|non_production> --data-class <phi|non_phi|unknown> --ownership <operator_owned|third_party_owned> ((--credential-env <ENV_NAME>|--credential-file <absolute-path>|--credential-stdin) --credential-kind <bearer|cookie> [--refresh-credential]|--credential-browser --browser-extension-id <id> [--page-session-adapter <absolute-adapter.json>]) --path-prefix <prefix> --method <METHOD> --test-category <category> (--seed-url <https-url>|--requests <absolute-requests.json>) [--allow-query-values] [--continue-on-auth-status] [--enable-discovery] [--observe-json-shape [--json-shape-aspnet-d] [--json-shape-key <safe-key>] [--json-shape-max-depth <1-4>]] [--json]
   http-authed validate-attested --scope <scope.json> [--json]
-  http-authed campaign-attested --scope <scope.json> --campaign-grant-sha256 <hex> --ledger <absolute-external-directory> --operator-id <id> [--credential-stdin|--credential-browser] [--materials <absolute-directory>] [--trusted-ledger-record-count <integer> --trusted-ledger-head-sha256 <hex>] [--json]
+  http-authed campaign-attested --scope <scope.json> --campaign-grant-sha256 <hex> --ledger <absolute-external-directory> --operator-id <id> [--credential-stdin|--credential-browser] [--refresh-credential] [--continue-on-auth-status] [--materials <absolute-directory>] [--trusted-ledger-record-count <integer> --trusted-ledger-head-sha256 <hex>] [--json]
+  http-authed status --scope <scope.json> [--campaign-grant-sha256 <hex>] --ledger <absolute-external-directory> [--operator-id <id>] [--trusted-ledger-record-count <integer> --trusted-ledger-head-sha256 <hex>] [--json]
+  http-authed finalize --scope <scope.json> [--campaign-grant-sha256 <hex>] --ledger <absolute-external-directory> [--operator-id <id>] [--trusted-ledger-record-count <integer> --trusted-ledger-head-sha256 <hex>] [--json]
   http-authed campaign-stop --ledger <absolute-external-directory> --campaign-grant-sha256 <hex> --operator-id <id> [--json]
 Boundary:
   Both planners and validators perform no network activity. Invoking plan-attested
@@ -105,6 +112,9 @@ const FLAG_OPTIONS = new Set([
   'credential-browser',
   'observe-json-shape',
   'json-shape-aspnet-d',
+  'allow-query-values',
+  'continue-on-auth-status',
+  'refresh-credential',
 ])
 const REPEATABLE_OPTIONS = new Set([
   'path-prefix',
@@ -174,13 +184,17 @@ const COMMANDS = {
       'preflight-url',
       'cleanup-not-after',
       'credential-env',
+      'credential-file',
       'credential-stdin',
       'credential-browser',
+      'refresh-credential',
       'browser-extension-id',
       'page-session-adapter',
       'credential-kind',
       'seed-method',
       'seed-test-category',
+      'allow-query-values',
+      'continue-on-auth-status',
       'enable-discovery',
       'observe-json-shape',
       'json-shape-aspnet-d',
@@ -220,6 +234,48 @@ const COMMANDS = {
       'materials',
       'credential-stdin',
       'credential-browser',
+      'refresh-credential',
+      'continue-on-auth-status',
+      'trusted-ledger-record-count',
+      'trusted-ledger-head-sha256',
+      'json',
+    ],
+  },
+  status: {
+    required: ['scope', 'ledger'],
+    optional: [
+      'campaign-grant-sha256',
+      'operator-id',
+      'trusted-ledger-record-count',
+      'trusted-ledger-head-sha256',
+      'json',
+    ],
+  },
+  'campaign-status': {
+    required: ['scope', 'ledger'],
+    optional: [
+      'campaign-grant-sha256',
+      'operator-id',
+      'trusted-ledger-record-count',
+      'trusted-ledger-head-sha256',
+      'json',
+    ],
+  },
+  finalize: {
+    required: ['scope', 'ledger'],
+    optional: [
+      'campaign-grant-sha256',
+      'operator-id',
+      'trusted-ledger-record-count',
+      'trusted-ledger-head-sha256',
+      'json',
+    ],
+  },
+  'campaign-finalize': {
+    required: ['scope', 'ledger'],
+    optional: [
+      'campaign-grant-sha256',
+      'operator-id',
       'trusted-ledger-record-count',
       'trusted-ledger-head-sha256',
       'json',
@@ -426,17 +482,12 @@ async function planInput(options, requestPlanIo = {}) {
   if (jsonShapeOptionsPresent && options['observe-json-shape'] !== true) {
     throw new Error('JSON shape options require --observe-json-shape')
   }
-  if (
-    options['observe-json-shape'] === true
-    && (!Array.isArray(options['json-shape-key']) || options['json-shape-key'].length === 0)
-  ) {
-    throw new Error('--observe-json-shape requires at least one --json-shape-key')
-  }
   const usesEnvironmentCredential = typeof options['credential-env'] === 'string'
+  const usesFileCredential = typeof options['credential-file'] === 'string'
   const usesStdinCredential = options['credential-stdin'] === true
   const usesBrowserCredential = options['credential-browser'] === true
-  if ([usesEnvironmentCredential, usesStdinCredential, usesBrowserCredential].filter(Boolean).length !== 1) {
-    throw new Error(`${command} requires exactly one of --credential-env, --credential-stdin, or --credential-browser`)
+  if ([usesEnvironmentCredential, usesFileCredential, usesStdinCredential, usesBrowserCredential].filter(Boolean).length !== 1) {
+    throw new Error(`${command} requires exactly one of --credential-env, --credential-file, --credential-stdin, or --credential-browser`)
   }
   if (usesBrowserCredential) {
     if (options['credential-kind'] !== undefined) {
@@ -492,8 +543,11 @@ async function planInput(options, requestPlanIo = {}) {
       : {
           ref: usesStdinCredential
             ? HTTP_AUTHED_STDIN_CREDENTIAL_REF
-            : `env:${options['credential-env']}`,
+            : (usesFileCredential
+                ? `file:${options['credential-file']}`
+                : `env:${options['credential-env']}`),
           kind: options['credential-kind'],
+          ...(options['refresh-credential'] === true ? { allowRotation: true } : {}),
         },
     target: {
       origin: options['target-origin'],
@@ -534,6 +588,8 @@ async function planInput(options, requestPlanIo = {}) {
       max_actions: optionalInteger(options, 'max-actions'),
     },
     mutationAuthorized: options['mutation-authorized'] === true,
+    allowQueryValues: options['allow-query-values'] === true,
+    continueOnAuthStatus: options['continue-on-auth-status'] === true,
     discovery: options['enable-discovery'] === true
       ? {
           enabled: true,
@@ -698,6 +754,102 @@ export async function main(
     ]))
     return
   }
+  if (command === 'status' || command === 'campaign-status') {
+    const trusted = trustedLedgerHead(options)
+    const verified = await readAndVerifyHistoricalHttpAuthedAuthorization({
+      scopePath: options.scope,
+      requiredMode: 'OPERATOR_ATTESTED_AUTHED',
+    })
+    if (
+      options['campaign-grant-sha256'] !== undefined
+      && options['campaign-grant-sha256'] !== verified.campaignGrantSha256
+    ) {
+      throw new Error('scope does not match the supplied --campaign-grant-sha256')
+    }
+    const operatorId = options['operator-id'] ?? verified.scope.authorization.operator_id
+    const projection = await readHttpAuthedCampaignProjection({
+      directory: options.ledger,
+      campaignGrantSha256: verified.campaignGrantSha256,
+      authorizationBindingSha256: verified.authorizationBindingSha256,
+      authorizationMode: verified.scope.authorization.mode,
+      independentlyVerified: verified.scope.authorization.independently_verified,
+      operatorId,
+      trustedHead: trusted,
+    })
+    if (options.json) {
+      write(terminalSafeSerializedJson(stableJson(projection)))
+      return
+    }
+    write(terminalSafeLines([
+      `ledger records: ${projection.record_count}`,
+      `ledger head sha256: ${projection.head_sha256}`,
+      `campaign stopped: ${projection.stopped}`,
+      `campaign stop reason: ${projection.stop_reason ?? 'none'}`,
+      `actions: ${projection.actions.length}`,
+      '',
+    ]))
+    return
+  }
+  if (command === 'finalize' || command === 'campaign-finalize') {
+    const trusted = trustedLedgerHead(options)
+    const verified = await readAndVerifyHistoricalHttpAuthedAuthorization({
+      scopePath: options.scope,
+      requiredMode: 'OPERATOR_ATTESTED_AUTHED',
+    })
+    if (
+      options['campaign-grant-sha256'] !== undefined
+      && options['campaign-grant-sha256'] !== verified.campaignGrantSha256
+    ) {
+      throw new Error('scope does not match the supplied --campaign-grant-sha256')
+    }
+    const operatorId = options['operator-id'] ?? verified.scope.authorization.operator_id
+    const ledger = await openHttpAuthedCampaignLedger({
+      directory: options.ledger,
+      campaignGrantSha256: verified.campaignGrantSha256,
+      authorizationBindingSha256: verified.authorizationBindingSha256,
+      authorizationMode: verified.scope.authorization.mode,
+      independentlyVerified: verified.scope.authorization.independently_verified,
+      operatorId,
+      initialize: false,
+      continueOnAuthStatus: verified.scope.continue_on_auth_status === true,
+      trustedHead: trusted,
+      now: clock,
+    })
+    let snapshot
+    try {
+      await ledger.observeStopRequest()
+      snapshot = await ledger.reconcileInterruptedDispatches()
+      if (!snapshot.stopped && snapshot.queued_actions > 0) {
+        snapshot = await ledger.stopCampaign('OPERATOR_REQUESTED')
+      }
+    } finally {
+      await ledger.close()
+    }
+    const summary = {
+      kind: 'last-aperture/http-authed-campaign-finalized',
+      schema_version: '1.0.0',
+      campaign_grant_sha256: verified.campaignGrantSha256,
+      record_count: snapshot.record_count,
+      head_sha256: snapshot.head_sha256,
+      queued_actions: snapshot.queued_actions,
+      terminal_actions: snapshot.terminal_actions,
+      stopped: snapshot.stopped,
+      stop_reason: snapshot.stop_reason,
+    }
+    if (options.json) {
+      write(terminalSafeSerializedJson(stableJson(summary)))
+      return
+    }
+    write(terminalSafeLines([
+      `finalized ledger records: ${summary.record_count}`,
+      `ledger head sha256: ${summary.head_sha256}`,
+      `terminal actions: ${summary.terminal_actions}`,
+      `campaign stopped: ${summary.stopped}`,
+      `campaign stop reason: ${summary.stop_reason ?? 'none'}`,
+      '',
+    ]))
+    return
+  }
   if (command === 'campaign-attested') {
     if (options['credential-browser'] === true && options['credential-stdin'] === true) {
       throw new Error(`${command} accepts only one explicit credential transport mode`)
@@ -713,6 +865,8 @@ export async function main(
       env,
       credentialInput: options['credential-stdin'] === true ? credentialInput : undefined,
       credentialStdinReader,
+      refreshCredential: options['refresh-credential'] === true,
+      continueOnAuthStatus: options['continue-on-auth-status'] === true,
       browserSessionRequested: options['credential-browser'] === true,
       browserTransportFactory,
       onBrowserPairing: async (pairing) => browserPairingWrite(renderBrowserPairing(pairing)),

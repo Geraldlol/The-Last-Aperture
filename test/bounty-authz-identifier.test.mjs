@@ -140,6 +140,18 @@ test('substitution preserves the original json type', () => {
   assert.equal(typeof JSON.parse(stringyMutated.body).order.id, 'string')
 })
 
+test('handles RFC 6901 ~0 and ~1 JSON Pointer escaping in keys', () => {
+  const original = request({
+    method: 'POST',
+    body: JSON.stringify({ 'a/b': { 'c~d': 2 } }),
+  })
+  const found = findIdentifierOccurrences(original, '2')
+  assert.equal(found.length, 1)
+  assert.equal(found[0].pointer, '/a~1b/c~0d')
+  const mutated = substituteIdentifier(original, found[0], '5')
+  assert.deepEqual(JSON.parse(mutated.body), { 'a/b': { 'c~d': 5 } })
+})
+
 test('substitution does not mutate the original request', () => {
   const original = request({ method: 'POST', body: JSON.stringify({ order: { id: 2 } }) })
   const found = findIdentifierOccurrences(original, '2')

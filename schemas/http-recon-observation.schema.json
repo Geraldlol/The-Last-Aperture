@@ -26,7 +26,7 @@
   ],
   "properties": {
     "schema_version": {
-      "const": "1.0.0"
+      "enum": ["1.0.0", "1.4.0"]
     },
     "kind": {
       "const": "red-team-audit/http-recon-observation"
@@ -43,7 +43,7 @@
     "sequence": {
       "type": "integer",
       "minimum": 1,
-      "maximum": 64
+      "maximum": 256
     },
     "observed_at": {
       "$ref": "#/$defs/timestamp"
@@ -139,9 +139,9 @@
     },
     "httpsUrl": {
       "type": "string",
-      "minLength": 10,
+      "minLength": 7,
       "maxLength": 2048,
-      "pattern": "^https://[^\\u0000-\\u0020\\u007f]+$"
+      "pattern": "^https?://[^\\u0000-\\u0020\\u007f]+$"
     },
     "authority": {
       "oneOf": [
@@ -293,7 +293,10 @@
       ],
       "properties": {
         "bytes": {
-          "type": "null"
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "maxLength": 1398104 }
+          ]
         },
         "sha256": {
           "$ref": "#/$defs/sha256"
@@ -304,10 +307,18 @@
           "maximum": 1048576
         },
         "retained_size": {
-          "const": 0
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1048576
         },
         "retained": {
-          "const": false
+          "type": "boolean"
+        },
+        "retained_body_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.?(?:/|$))(?!.*//)[^\\u0000-\\u001f\\u007f\\\\]+$"
         },
         "truncated": {
           "type": "boolean"
@@ -360,28 +371,45 @@
           ]
         },
         "tls_protocol": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 32,
-          "pattern": "^[A-Za-z0-9._-]+$"
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "pattern": "^[A-Za-z0-9._-]+$"
+            }
+          ]
         },
         "tls_cipher": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[A-Za-z0-9._-]+$"
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._-]+$"
+            }
+          ]
         },
         "tls_verification": {
           "enum": [
             "PKIX_HOSTNAME",
-            "PKIX_HOSTNAME_AND_SPKI_PIN"
+            "PKIX_HOSTNAME_AND_SPKI_PIN",
+            "INSECURE_HTTP_OPT_IN"
           ]
         },
         "peer_certificate_sha256": {
-          "$ref": "#/$defs/sha256"
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/sha256" }
+          ]
         },
         "peer_spki_sha256": {
-          "$ref": "#/$defs/sha256"
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/sha256" }
+          ]
         }
       }
     },

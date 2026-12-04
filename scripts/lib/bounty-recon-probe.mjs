@@ -43,6 +43,42 @@ function intOrNull(value) {
   return Number.isInteger(parsed) ? parsed : null
 }
 
+async function readBoundedTextSlice(response, maxBytes, abortController) {
+  if (response?.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader()
+    const chunks = []
+    let length = 0
+    try {
+      while (length < maxBytes) {
+        const part = await reader.read()
+        if (part.done) break
+        const bytes = part.value instanceof Uint8Array
+          ? part.value
+          : Buffer.from(String(part.value ?? ''), 'utf8')
+        const remaining = maxBytes - length
+        if (bytes.byteLength >= remaining) {
+          chunks.push(Buffer.from(bytes.subarray(0, remaining)))
+          length += remaining
+          abortController?.abort()
+          Promise.resolve().then(() => reader.cancel()).catch(() => {})
+          break
+        }
+        chunks.push(Buffer.from(bytes))
+        length += bytes.byteLength
+      }
+      return Buffer.concat(chunks, length).toString('utf8')
+    } catch {
+      Promise.resolve().then(() => reader.cancel()).catch(() => {})
+      return chunks.length > 0 ? Buffer.concat(chunks, length).toString('utf8') : ''
+    }
+  }
+  if (typeof response?.text === 'function') {
+    const text = await response.text().catch(() => '')
+    return text.slice(0, maxBytes)
+  }
+  return ''
+}
+
 export async function probeHost({
   approval,
   limiter,
@@ -61,6 +97,11 @@ export async function probeHost({
 
   const base = { url: approval.url, status: null, server: null, title: null,
     content_type: null, content_length: null, location: null, tech_hints: [], error: null }
+  const abortController = new AbortController()
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
+  const signal = typeof AbortSignal.any === 'function'
+    ? AbortSignal.any([timeoutSignal, abortController.signal])
+    : timeoutSignal
   try {
     const response = await fetchImpl(approval.url, {
       method: 'GET',
@@ -68,14 +109,14 @@ export async function probeHost({
       // redirect walks a scanner straight out of the sealed perimeter; the
       // target becomes a fresh candidate that must pass the gate on its own.
       redirect: 'manual',
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
       headers: { 'User-Agent': approval.userAgent },
     })
     const headers = response.headers
     const contentType = headers?.get?.('content-type') ?? null
     let title = null
     if (typeof contentType === 'string' && contentType.includes('html')) {
-      const body = await response.text().catch(() => '')
+      const body = await readBoundedTextSlice(response, MAX_TITLE_SCAN_BYTES, abortController)
       title = extractTitle(body)
     }
     return {

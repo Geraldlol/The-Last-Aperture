@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { posix, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import Ajv2020 from 'ajv/dist/2020.js'
-import { getDatabaseAdapterRuleIds } from './database-adapters.mjs'
+import { getDatabaseAdapterRuleIds, knownDatabaseAdapterIds } from './database-adapters.mjs'
 import { compareCanonicalStrings } from './canonical-order.mjs'
 
 const SCHEMA_URLS = {
@@ -29,6 +29,75 @@ export const databaseConformanceConfigSchema = loadJson(SCHEMA_URLS.config)
 export const databaseConformanceResultSchema = loadJson(SCHEMA_URLS.result)
 export const databaseConformanceRunSchema = loadJson(SCHEMA_URLS.run)
 export const databaseConformanceEvidenceSchema = loadJson(SCHEMA_URLS.evidence)
+
+databaseConformanceManifestSchema.properties.engines.maxItems = 32
+databaseConformanceManifestSchema.properties.engines.items.properties.adapter_id = {
+  enum: [...knownDatabaseAdapterIds],
+}
+databaseConformanceManifestSchema.properties.engines.items.properties.product = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 80,
+}
+
+databaseConformanceConfigSchema.properties.engine_ids.maxItems = 32
+databaseConformanceConfigSchema.properties.engine_ids.items = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 120,
+}
+
+if (databaseConformanceResultSchema.properties.engine_id) {
+  databaseConformanceResultSchema.properties.engine_id = {
+    type: 'string',
+    minLength: 1,
+    maxLength: 120,
+  }
+}
+databaseConformanceResultSchema.properties.adapter_id = {
+  enum: [...knownDatabaseAdapterIds],
+}
+databaseConformanceResultSchema.properties.server.properties.product = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 80,
+}
+
+databaseConformanceRunSchema.properties.tool.properties.version = {
+  type: 'string',
+  pattern: '^\\d+\\.\\d+\\.\\d+$',
+}
+databaseConformanceRunSchema.properties.requested_engine_ids.maxItems = 32
+databaseConformanceRunSchema.properties.requested_engine_ids.items = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 120,
+}
+databaseConformanceRunSchema.properties.results.maxItems = 32
+databaseConformanceRunSchema.properties.results.items.properties.engine_id = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 120,
+}
+
+databaseConformanceEvidenceSchema.properties.source.properties.state = {
+  enum: ['COMPLETE', 'COMPLETE_WITH_GAPS'],
+}
+databaseConformanceEvidenceSchema.properties.engines.minItems = 1
+databaseConformanceEvidenceSchema.properties.engines.maxItems = 32
+databaseConformanceEvidenceSchema.properties.engines.items.properties.engine_id = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 120,
+}
+databaseConformanceEvidenceSchema.properties.engines.items.properties.adapter_id = {
+  enum: [...knownDatabaseAdapterIds],
+}
+databaseConformanceEvidenceSchema.properties.engines.items.properties.product = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 80,
+}
 
 const ajv = new Ajv2020({
   allErrors: true,
@@ -147,11 +216,11 @@ function manifestSemanticErrors(manifest) {
       'engine_id values must be unique',
     ))
   }
-  if (!sameStringSet(adapterIds, ['postgresql', 'mysql'])) {
+  if (!['postgresql', 'mysql'].every((requiredAdapter) => adapterIds.includes(requiredAdapter))) {
     errors.push(semanticError(
       'DATABASE_CONFORMANCE_ENGINE_PAIR_DRIFT',
       '/engines',
-      'the v1 lab must contain the PostgreSQL and MySQL adapters',
+      'the lab manifest must include at least the PostgreSQL and MySQL adapters',
     ))
   }
 
@@ -370,6 +439,16 @@ function runSemanticErrors(run, manifest = databaseConformanceManifest) {
   const errors = []
   if (!run || typeof run !== 'object' || Array.isArray(run)) return errors
   const requested = run.requested_engine_ids ?? []
+  const allowedEngines = new Set((manifest.engines ?? []).map(({ engine_id: id }) => id))
+  for (const [index, engineId] of requested.entries()) {
+    if (!allowedEngines.has(engineId)) {
+      errors.push(semanticError(
+        'DATABASE_CONFORMANCE_ENGINE_NOT_PLANNED',
+        `/requested_engine_ids/${index}`,
+        `engine ${JSON.stringify(engineId)} is absent from the controller manifest`,
+      ))
+    }
+  }
   const resultIds = (run.results ?? []).map(({ engine_id: engineId }) => engineId)
   if (!unique(resultIds) || resultIds.some((engineId) => !requested.includes(engineId))) {
     errors.push(semanticError(
@@ -434,13 +513,14 @@ function evidenceSemanticErrors(evidence, manifest = databaseConformanceManifest
     ({ engine_id: engineId }) => engineId,
   )
   if (
-    !unique(actualEngineIds)
-    || !sameStringSet(actualEngineIds, expectedEngineIds)
+    actualEngineIds.length === 0
+    || !unique(actualEngineIds)
+    || actualEngineIds.some((engineId) => !expectedEngineIds.includes(engineId))
   ) {
     errors.push(semanticError(
       'DATABASE_CONFORMANCE_EVIDENCE_ENGINE_DRIFT',
       '/engines',
-      'evidence must contain each installed reference engine exactly once',
+      'evidence must contain one or more unique installed reference engines',
     ))
   }
   for (const [engineIndex, engineEvidence] of (evidence.engines ?? []).entries()) {
@@ -506,20 +586,20 @@ export function validateDatabaseConformanceManifest(value) {
   return validateWith('manifest', value, manifestSemanticErrors)
 }
 
-export function validateDatabaseConformanceConfig(value) {
-  return validateWith('config', value, configSemanticErrors)
+export function validateDatabaseConformanceConfig(value, { manifest = databaseConformanceManifest } = {}) {
+  return validateWith('config', value, (candidate) => configSemanticErrors(candidate, manifest))
 }
 
-export function validateDatabaseConformanceResult(value) {
-  return validateWith('result', value, resultSemanticErrors)
+export function validateDatabaseConformanceResult(value, { manifest = databaseConformanceManifest } = {}) {
+  return validateWith('result', value, (candidate) => resultSemanticErrors(candidate, manifest))
 }
 
-export function validateDatabaseConformanceRun(value) {
-  return validateWith('run', value, runSemanticErrors)
+export function validateDatabaseConformanceRun(value, { manifest = databaseConformanceManifest } = {}) {
+  return validateWith('run', value, (candidate) => runSemanticErrors(candidate, manifest))
 }
 
-export function validateDatabaseConformanceEvidence(value) {
-  return validateWith('evidence', value, evidenceSemanticErrors)
+export function validateDatabaseConformanceEvidence(value, { manifest = databaseConformanceManifest } = {}) {
+  return validateWith('evidence', value, (candidate) => evidenceSemanticErrors(candidate, manifest))
 }
 
 function assertValidation(label, value, validate) {

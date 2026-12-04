@@ -66,11 +66,19 @@ test('plan refuses hard-linked sources and linked source ancestors', async (t) =
   const source = join(root, 'source.tar')
   const alias = join(root, 'source-alias.tar')
   await copyFile(FIXTURE, source)
-  await link(source, alias)
-  await assert.rejects(
-    () => adapter.plan({ ...REQUEST, source_path: alias }),
-    (error) => error?.code === 'ARTIFACT_SOURCE_NOT_REGULAR',
-  )
+  let hardLinked = false
+  try {
+    await link(source, alias)
+    hardLinked = true
+  } catch (error) {
+    if (!['EPERM', 'EACCES'].includes(error?.code)) throw error
+  }
+  if (hardLinked) {
+    await assert.rejects(
+      () => adapter.plan({ ...REQUEST, source_path: alias }),
+      (error) => error?.code === 'ARTIFACT_SOURCE_NOT_REGULAR',
+    )
+  }
 
   const outside = join(root, 'outside')
   const linked = join(root, 'linked')

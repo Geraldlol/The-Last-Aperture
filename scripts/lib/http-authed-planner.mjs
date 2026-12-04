@@ -58,6 +58,7 @@ const DISCOVERY_SOURCES = Object.freeze([
 
 const STATE_SAFE_METHODS = new Set(['HEAD', 'GET', 'OPTIONS'])
 const SYNTHETIC_VALUE = /^SYNTHETIC_[A-Z0-9_-]{4,128}$/
+const SAFE_QUERY_VALUE = /^[A-Za-z0-9._~:@!$&'()*+,;=-]{1,256}$/
 
 export class HttpAuthedPlannerError extends Error {
   constructor(code, message) {
@@ -155,6 +156,7 @@ function plannedCredential(credential, bindingSha256) {
     ref: credential.ref,
     kind: credential.kind,
     binding_sha256: bindingSha256,
+    ...(credential.allowRotation === true ? { allow_rotation: true } : {}),
   }
 }
 
@@ -238,10 +240,12 @@ function buildResponseObservation(observation) {
       'response observation must be an explicit bounded object',
     )
   }
-  const safeKeyNames = requireArray(
-    observation.safeKeyNames,
-    'responseObservation.safeKeyNames',
-  )
+  const safeKeyNames = observation.safeKeyNames === undefined
+    ? undefined
+    : requireArray(
+        observation.safeKeyNames,
+        'responseObservation.safeKeyNames',
+      )
   if (observation.aspNetD !== undefined && typeof observation.aspNetD !== 'boolean') {
     throw plannerError(
       'HTTP_AUTHED_PLAN_RESPONSE_OBSERVATION_INVALID',
@@ -260,11 +264,11 @@ function buildResponseObservation(observation) {
       ? 'ASPNET_D_JSON_SHAPE_ONLY'
       : 'JSON_SHAPE_ONLY',
     max_depth: maxDepth,
-    safe_key_names: safeKeyNames,
+    ...(safeKeyNames === undefined ? {} : { safe_key_names: safeKeyNames }),
   }
 }
 
-function buildDiscovery(discovery, { targetOrigin, pathPrefixes, methods, categories, limits }) {
+function buildDiscovery(discovery, { targetOrigin, pathPrefixes, methods, categories, limits, allowQueryValues }) {
   if (discovery === undefined || discovery === false) return undefined
   if (discovery !== true && (
     discovery === null
@@ -282,6 +286,9 @@ function buildDiscovery(discovery, { targetOrigin, pathPrefixes, methods, catego
     sources: options.sources ?? [...DISCOVERY_SOURCES],
     candidate_methods: candidateMethods,
     test_category: options.testCategory ?? categories[0],
+    ...(allowQueryValues === true || options.allowQueryValues === true
+      ? { allow_query_values: true }
+      : {}),
     synthetic_query_values: options.syntheticQueryValues ?? {},
     synthetic_path_values: options.syntheticPathValues ?? {},
     max_response_bytes: options.maxResponseBytes ?? limits.max_response_bytes,
@@ -369,11 +376,20 @@ function assertSyntheticPersistedIdentifier(value, label) {
   }
 }
 
-function assertPersistenceSafeUrl(url, label) {
+function assertPersistenceSafeUrl(url, label, allowQueryValues = false) {
   let parsed
   try {
     parsed = new URL(url)
   } catch {
+    return
+  }
+  if (allowQueryValues === true) {
+    if ([...parsed.searchParams.values()].some((value) => !SAFE_QUERY_VALUE.test(value))) {
+      throw plannerError(
+        'HTTP_AUTHED_PLAN_QUERY_INVALID',
+        `${label} query values must be bounded printable RFC 3986 query values`,
+      )
+    }
     return
   }
   if ([...parsed.searchParams.values()].some((value) => !SYNTHETIC_VALUE.test(value))) {
@@ -384,11 +400,11 @@ function assertPersistenceSafeUrl(url, label) {
   }
 }
 
-function assertPersistedScopeMetadataIsSynthetic(requests, preflightUrl) {
-  assertPersistenceSafeUrl(preflightUrl, 'credential preflight URL')
+function assertPersistedScopeMetadataIsSynthetic(requests, preflightUrl, allowQueryValues = false) {
+  assertPersistenceSafeUrl(preflightUrl, 'credential preflight URL', allowQueryValues)
   for (const [index, action] of requests.entries()) {
     const label = `seedRequests[${index}]`
-    assertPersistenceSafeUrl(action.url, `${label} URL`)
+    assertPersistenceSafeUrl(action.url, `${label} URL`, allowQueryValues)
     if (action.request_body !== undefined) {
       assertSyntheticPersistedIdentifier(action.request_body.body_id, `${label} body_id`)
     }
@@ -403,7 +419,7 @@ function assertPersistedScopeMetadataIsSynthetic(requests, preflightUrl) {
       ['rollback', action.rollback],
       ['rollback.verification_read', action.rollback?.verification_read],
     ]) {
-      assertPersistenceSafeUrl(request?.url, `${label} ${nestedLabel} URL`)
+      assertPersistenceSafeUrl(request?.url, `${label} ${nestedLabel} URL`, allowQueryValues)
     }
     if (action.rollback?.request_body !== undefined) {
       assertSyntheticPersistedIdentifier(
@@ -416,6 +432,7 @@ function assertPersistedScopeMetadataIsSynthetic(requests, preflightUrl) {
 
 function assertDiscoverySeedsArePersistenceSafe(scope) {
   if (scope.discovery === undefined) return
+  const allowQueryValues = scope.allow_query_values === true || scope.discovery.allow_query_values === true
   for (const action of scope.requests) {
     let parsed
     try {
@@ -426,9 +443,12 @@ function assertDiscoverySeedsArePersistenceSafe(scope) {
         'every discovery seed must use one persistence-safe scoped HTTPS URL',
       )
     }
+    const invalidQuery = allowQueryValues
+      ? [...parsed.searchParams.values()].some((value) => !SAFE_QUERY_VALUE.test(value))
+      : [...parsed.searchParams.values()].some((value) => !SYNTHETIC_VALUE.test(value))
     if (
       parsed.hash !== ''
-      || [...parsed.searchParams.values()].some((value) => !SYNTHETIC_VALUE.test(value))
+      || invalidQuery
     ) {
       throw plannerError(
         'HTTP_AUTHED_PLAN_DISCOVERY_SEED_INVALID',
@@ -487,9 +507,11 @@ async function planHttpAuthedScope(input, deps) {
       'authorized methods must include GET for credential preflight',
     )
   }
+  const allowQueryValues = planned.allowQueryValues === true
+  const continueOnAuthStatus = planned.continueOnAuthStatus === true
   const requests = normalizeSeeds(planned.seedRequests, categories, mutationAuthorized)
   const preflightUrl = planned.liveness?.credentialPreflightUrl ?? requests[0].url
-  assertPersistedScopeMetadataIsSynthetic(requests, preflightUrl)
+  assertPersistedScopeMetadataIsSynthetic(requests, preflightUrl, allowQueryValues)
   const limits = normalizeLimits(planned.limits)
   const responseObservation = buildResponseObservation(planned.responseObservation)
   const browserSession = credential.mode === 'CHROME_ACTIVE_TAB_SESSION'
@@ -559,6 +581,8 @@ async function planHttpAuthedScope(input, deps) {
     stop_conditions: [...STOP_CONDITIONS],
     requests,
   }
+  if (allowQueryValues) scope.allow_query_values = true
+  if (continueOnAuthStatus) scope.continue_on_auth_status = true
   if (responseObservation !== undefined) scope.response_observation = responseObservation
   const discovery = buildDiscovery(planned.discovery, {
     targetOrigin: target.origin,
@@ -566,6 +590,7 @@ async function planHttpAuthedScope(input, deps) {
     methods,
     categories,
     limits,
+    allowQueryValues,
   })
   if (discovery !== undefined) scope.discovery = discovery
   assertDiscoverySeedsArePersistenceSafe(scope)

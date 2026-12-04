@@ -122,16 +122,44 @@ test('assertNoSecretLeak throws on a leak and passes clean text', () => {
   assert.doesNotThrow(() => assertNoSecretLeak('clean', ['', null, undefined]))
 })
 
-test('only a bypass candidate is reportable', () => {
-  assert.deepEqual(REPORTABLE_VERDICTS, ['AUTHZ_BYPASS_CANDIDATE'])
+test('only candidate verdicts are reportable', () => {
+  assert.ok(REPORTABLE_VERDICTS.includes('AUTHZ_BYPASS_CANDIDATE'))
+  assert.ok(REPORTABLE_VERDICTS.includes('OOB_INTERACTION_CANDIDATE'))
+  assert.ok(REPORTABLE_VERDICTS.includes('INJECTION_ERROR_CANDIDATE'))
+  assert.ok(REPORTABLE_VERDICTS.includes('DIFFERENTIAL_CANDIDATE'))
+  assert.ok(REPORTABLE_VERDICTS.includes('SSRF_OOB'))
+  assert.ok(REPORTABLE_VERDICTS.includes('ERROR_INJECTION'))
+  assert.ok(REPORTABLE_VERDICTS.includes('PASSIVE'))
   assert.equal(isReportable(result()), true)
   for (const verdict of [
     'UNPROVEN_VOLATILE', 'ACCESS_DENIED', 'NOT_FOUND',
     'DIFFERENT_CONTENT', 'SERVER_ERROR', 'REPLAY_FAILED', 'ABSENT_PROBE',
+    'NO_SIGNAL', 'PROBE_FAILED',
   ]) {
     assert.equal(isReportable(result({ verdict })), false, verdict)
     assert.ok(explainUnreportable(result({ verdict })).length > 10, verdict)
   }
+})
+
+test('renders scan candidate reports for SSRF_OOB, ERROR_INJECTION, and PASSIVE secrets', () => {
+  const oobReport = renderAuthzReport({
+    result: {
+      url: 'https://api.acme.example/api/fetch?url=http://example.com',
+      method: 'GET',
+      verdict: 'OOB_INTERACTION_CANDIDATE',
+      class: 'ssrf-oob',
+      insertion: 'query:url',
+      oob_host: 'corrnonce.oast.fun',
+      rationale: '1 out-of-band dns interaction correlated to query:url',
+    },
+    scope: scope(),
+    testerRole: ALICE,
+    request: request(),
+    generatedAt: '2026-08-21T12:00:00.000Z',
+  })
+  assert.match(oobReport, /Server-side outbound interaction candidate/)
+  assert.match(oobReport, /corrnonce\.oast\.fun/)
+  assert.doesNotThrow(() => assertNoSecretLeak(oobReport, [SECRET]))
 })
 
 test('drafting refuses an unreportable verdict and says why', () => {

@@ -141,7 +141,7 @@ test('builds a target-neutral native interaction contract from redacted web evid
 
   const read = contract.endpoints.find(({ method }) => method === 'GET')
   assert.equal(read.pagination, 'OFFSET_OR_PAGE_PARAMETERS_OBSERVED')
-  assert.deepEqual(read.side_effect, { classification: 'UNKNOWN', basis: 'UNCLASSIFIED' })
+  assert.deepEqual(read.side_effect, { classification: 'READ_CANDIDATE', basis: 'HTTP_METHOD_ONLY' })
   assert.deepEqual(read.request.query_parameters.map(({ name }) => name), ['limit', 'page'])
   assert.deepEqual(read.auth.request_cookie_names, ['SessionToken'])
 
@@ -663,4 +663,28 @@ test('contract preserves source-capture shape omission gaps', () => {
     contract.gaps.some(({ code }) => code === 'WEB_EVIDENCE_BODY_FIELDS_TRUNCATED'),
     true,
   )
+})
+
+test('GET, HEAD, and OPTIONS without write indicators classify as READ_CANDIDATE via HTTP_METHOD_ONLY', () => {
+  const evidence = importWebHarEvidence({ log: { entries: [
+    entry({ method: 'GET', url: 'https://portal.example/api/items/42', status: 200 }),
+    entry({ method: 'HEAD', url: 'https://portal.example/api/items/42', status: 200 }),
+    entry({ method: 'OPTIONS', url: 'https://portal.example/api/items/42', status: 204 }),
+  ] } }, {
+    sourceSha256: 'e'.repeat(64),
+    targetOrigins: ['https://portal.example'],
+    pathLiterals: ['items'],
+  })
+  const contract = buildNativeInteractionContract({
+    webSessionEvidence: [evidence],
+    reverseEvidence: [],
+    generatedAt: '2026-09-11T12:01:00.000Z',
+  })
+  for (const method of ['GET', 'HEAD', 'OPTIONS']) {
+    const endpoint = contract.endpoints.find((item) => item.method === method)
+    assert.deepEqual(endpoint.side_effect, {
+      classification: 'READ_CANDIDATE',
+      basis: 'HTTP_METHOD_ONLY',
+    }, method)
+  }
 })

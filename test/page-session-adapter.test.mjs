@@ -196,3 +196,45 @@ test('page session adapter file reader accepts only a stable bounded local regul
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+test('page session adapter supports COOKIE and DOM_META sources for CSRF tokens and rejects event-handler attributes', () => {
+  const cookieAdapter = adapter({
+    source: {
+      type: 'COOKIE',
+      key: 'XSRF-TOKEN',
+      extraction: { mode: 'RAW' },
+    },
+    carrier: {
+      type: 'REQUEST_HEADER',
+      name: 'x-xsrf-token',
+    },
+  })
+  assert.deepEqual(normalizePageSessionAdapter(cookieAdapter), cookieAdapter)
+  assert.match(pageSessionAdapterSha256(cookieAdapter), /^[a-f0-9]{64}$/)
+
+  const domMetaAdapter = adapter({
+    source: {
+      type: 'DOM_META',
+      key: 'csrf-token',
+      attribute: 'content',
+      extraction: { mode: 'RAW' },
+    },
+    carrier: {
+      type: 'REQUEST_HEADER',
+      name: 'x-csrf-token',
+    },
+  })
+  assert.deepEqual(normalizePageSessionAdapter(domMetaAdapter), domMetaAdapter)
+
+  assert.throws(
+    () => normalizePageSessionAdapter(adapter({
+      source: {
+        type: 'DOM_META',
+        key: 'csrf-token',
+        attribute: 'onclick',
+        extraction: { mode: 'RAW' },
+      },
+    })),
+    { code: 'PAGE_SESSION_ADAPTER_INVALID' },
+  )
+})

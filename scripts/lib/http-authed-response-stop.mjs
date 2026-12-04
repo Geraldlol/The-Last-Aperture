@@ -1,7 +1,7 @@
 const NON_FOLLOWABLE_3XX_STATUSES = new Set([304, 305, 306])
 
-export function httpAuthedResponseStopReason(status) {
-  if (status === 401 || status === 403) return 'CREDENTIAL_INVALID'
+export function httpAuthedResponseStopReason(status, { continueOnAuthStatus = false } = {}) {
+  if ((status === 401 || status === 403) && !continueOnAuthStatus) return 'CREDENTIAL_INVALID'
   if (status === 429) return 'LIMIT_REACHED'
   if (
     Number.isSafeInteger(status)

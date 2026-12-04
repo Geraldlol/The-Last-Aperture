@@ -22,15 +22,18 @@ export function createRateLimiter({ ratePerSecond, now, sleep }) {
   return {
     async acquire() {
       const current = now()
-      if (nextAllowedAt !== null && current < nextAllowedAt) {
-        const wait = nextAllowedAt - current
+      const scheduledAt = nextAllowedAt !== null && current < nextAllowedAt
+        ? nextAllowedAt
+        : current
+      const wait = scheduledAt - current
+      // Reserved synchronously before awaiting sleep so concurrent callers
+      // serialize into distinct interval slots instead of bursting together.
+      nextAllowedAt = scheduledAt + intervalMs
+      issued += 1
+      if (wait > 0) {
         waitedMs += wait
         await sleep(wait)
       }
-      // Anchored to the moment the token is issued rather than to a running
-      // schedule, so idling never banks credit for a later burst.
-      nextAllowedAt = now() + intervalMs
-      issued += 1
     },
     stats() {
       return { issued, waitedMs }

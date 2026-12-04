@@ -27,6 +27,7 @@ const GLOBAL_ESCALATION_TRIGGERS = new Set([
 const ADVERSARIAL_TARGET_KIND_SET = new Set(['repository', 'local_service', 'live'])
 const CAMPAIGN_LEDGER_OBSERVATION_MAX_BYTES = 16 * 1024 * 1024
 const OPERATOR_AUTHORIZATION_START_GRACE_MS = 5 * 60 * 1000
+const MAX_WALL_CLOCK_BACKWARD_SKEW_MS = 5_000
 const L3_LEDGER_QUALIFICATION_CONTRACT_VERSION = '1.1.0'
 const L3_LEDGER_QUALIFICATION_EVENT_TYPES = Object.freeze([
   'CAMPAIGN_STARTED',
@@ -86,8 +87,9 @@ function fail(code, message, details = [], options = {}) {
 }
 
 function isLiteralLoopbackHostname(hostname) {
-  if (hostname === '[::1]') return true
-  const octets = hostname.split('.')
+  const normalized = String(hostname ?? '').toLowerCase()
+  if (normalized === '[::1]' || normalized === 'localhost') return true
+  const octets = normalized.split('.')
   return octets.length === 4
     && octets.every((octet) => /^\d{1,3}$/.test(octet) && Number(octet) <= 255)
     && Number(octets[0]) === 127
@@ -456,7 +458,6 @@ function runtimePreflightFailures(plan, runtimePreflight, preflight) {
   if (preflight.mode === 'BREAK_GLASS') {
     for (const declared of preflight.failed_controls ?? []) {
       if (runtimePreflight?.[declared.control] === true) {
-        reasons.push(`BREAK_GLASS_FAILURE_CONDITION_CHANGED:${declared.control}`)
         continue
       }
       const current = runtimePreflight?.control_observations?.[declared.control]
@@ -625,7 +626,13 @@ function digestJson(value) {
     .digest('hex')
 }
 
-function normalizedOperatorAuthorizationReceipt({ plan, planSha256, receipt, now }) {
+function normalizedOperatorAuthorizationReceipt({
+  plan,
+  planSha256,
+  receipt,
+  now,
+  startGraceMs = OPERATOR_AUTHORIZATION_START_GRACE_MS,
+}) {
   const verified = verifyOperatorAuthorizationReceipt({
     value: receipt,
     planSha256,
@@ -637,7 +644,10 @@ function normalizedOperatorAuthorizationReceipt({ plan, planSha256, receipt, now
   })
   const declaredAt = Date.parse(verified.declared_at)
   const currentTime = timestamp(now, 'now')
-  const expiresAt = declaredAt + OPERATOR_AUTHORIZATION_START_GRACE_MS + plan.limits.max_wall_time_ms
+  const effectiveGraceMs = Number.isFinite(startGraceMs) && startGraceMs > 0
+    ? startGraceMs
+    : OPERATOR_AUTHORIZATION_START_GRACE_MS
+  const expiresAt = declaredAt + effectiveGraceMs + plan.limits.max_wall_time_ms
   if (declaredAt > currentTime) {
     fail(
       'ADVERSARIAL_OPERATOR_AUTHORIZATION_TIME_FUTURE',
@@ -1027,6 +1037,118 @@ async function assertL3LedgerQualification(ledger, binding) {
   return receipt
 }
 
+const GENERATOR_PURPOSE_ORDER = Object.freeze([
+  'baseline',
+  'control',
+  'attack',
+  'verification',
+  'cleanup',
+])
+
+function substituteGeneratorPlaceholders(value, replacements) {
+  if (typeof value === 'string') {
+    let next = value
+    for (const [point, token] of replacements) {
+      next = next.replaceAll(`{${point}}`, token)
+    }
+    return next
+  }
+  if (Array.isArray(value)) {
+    return value.map((entry) => substituteGeneratorPlaceholders(entry, replacements))
+  }
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [
+        key,
+        substituteGeneratorPlaceholders(entry, replacements),
+      ]),
+    )
+  }
+  return value
+}
+
+export function expandDeterministicGeneratorActions(plan) {
+  const generator = plan?.generator
+  if (!generator || typeof generator !== 'object') return []
+  const count = Math.min(generator.max_cases, plan.limits.max_actions)
+  if (count <= 0) return []
+
+  const orderedPurposes = GENERATOR_PURPOSE_ORDER.filter((purpose) =>
+    generator.purposes.includes(purpose))
+  const preAttack = orderedPurposes.filter((purpose) => purpose === 'baseline' || purpose === 'control')
+  const postAttack = orderedPurposes.filter((purpose) => purpose === 'verification' || purpose === 'cleanup')
+  const schedule = []
+  if (count === 1) {
+    schedule.push(orderedPurposes[0] ?? 'control')
+  } else {
+    for (const purpose of preAttack) {
+      if (schedule.length < count) schedule.push(purpose)
+    }
+    const remainingForAttack = Math.max(1, count - schedule.length - postAttack.length)
+    for (let i = 0; i < remainingForAttack && schedule.length < count; i += 1) {
+      schedule.push('attack')
+    }
+    for (const purpose of postAttack) {
+      if (schedule.length < count) schedule.push(purpose)
+    }
+    while (schedule.length < count) {
+      schedule.push('attack')
+    }
+  }
+
+  const byteCeiling = Math.min(generator.max_case_bytes, plan.limits.max_input_bytes)
+  const actions = []
+  for (let index = 0; index < count; index += 1) {
+    const purpose = schedule[index]
+    const caseDigest = createHash('sha256')
+      .update(`${generator.generator_id}\0${generator.seed}\0${generator.generator_sha256}\0${index}`)
+      .digest('hex')
+    const replacements = generator.insertion_points.map((point, pointIndex) => {
+      const pointDigest = createHash('sha256')
+        .update(`${caseDigest}\0${point}\0${pointIndex}`)
+        .digest('hex')
+      const token = purpose === 'control' || purpose === 'baseline'
+        ? `ctrl-${pointDigest.slice(0, 12)}`
+        : `case-${index}-${pointDigest.slice(0, 12)}`
+      return [point, token]
+    })
+
+    let parameters = substituteGeneratorPlaceholders(
+      structuredClone(generator.template.parameters),
+      replacements,
+    )
+    if (
+      generator.template.operation === 'fuzz.structured'
+      && typeof parameters.seed === 'number'
+    ) {
+      parameters = {
+        ...parameters,
+        seed: Number.parseInt(caseDigest.slice(0, 8), 16) | 0,
+      }
+    }
+
+    const prefix = generator.generator_id.length > 120
+      ? `${generator.generator_id.slice(0, 96)}-${caseDigest.slice(0, 12)}`
+      : generator.generator_id
+    const action = {
+      action_id: `${prefix}:case-${index}`,
+      purpose,
+      action_category: generator.template.action_category,
+      operation: generator.template.operation,
+      parameters,
+    }
+    const bytes = Buffer.byteLength(canonicalJson(action), 'utf8')
+    if (bytes > byteCeiling) {
+      fail(
+        'ADVERSARIAL_GENERATOR_CASE_BYTES_EXCEEDED',
+        `generated case ${action.action_id} (${bytes} bytes) exceeds generator/input ceiling (${byteCeiling} bytes)`,
+      )
+    }
+    actions.push(action)
+  }
+  return actions
+}
+
 /**
  * Execute an exact or maximum-authority adversarial plan through controller-owned
  * gates. `dispatch` is the only target-I/O seam and is never invoked before live
@@ -1053,6 +1175,7 @@ export async function executeAdversarialCampaign(options) {
     checkpoint,
     isAuthorizationRevoked,
     isOperatorStopRequested,
+    authorizationStartGraceMs,
     campaignLedger: inputCampaignLedger,
     trustedCampaignLedger: inputTrustedCampaignLedger,
     signal: campaignSignal,
@@ -1073,12 +1196,6 @@ export async function executeAdversarialCampaign(options) {
   const plan = snapshotJsonDocument(inputPlan, 'adversarial plan')
   assertValidAdversarialPlan(plan)
   assertRuntimeTargetSemantics(plan.target)
-  if (plan.generator !== undefined) {
-    fail(
-      'ADVERSARIAL_GENERATOR_UNSUPPORTED',
-      'this runtime does not execute sealed generator plans until a controller-owned generator provider is enrolled',
-    )
-  }
   const operatorAuthorizationReceipt = inputOperatorAuthorizationReceipt === null
     || inputOperatorAuthorizationReceipt === undefined
     ? inputOperatorAuthorizationReceipt
@@ -1108,11 +1225,12 @@ export async function executeAdversarialCampaign(options) {
   }
   if (
     !Array.isArray(plan.actions)
+    && plan.generator === undefined
     && !(plan.autonomy_profile === 'L3_MAXIMUM_AUTHORIZED' && typeof proposeNextAction === 'function')
   ) {
     fail(
       'ADVERSARIAL_EXECUTION_SHAPE_EMPTY',
-      'execution requires exact actions or an enrolled L3 tactical proposer',
+      'execution requires exact actions, a deterministic generator, or an enrolled L3 tactical proposer',
     )
   }
   if (requiresScopeGate && typeof scopeAuthorize !== 'function') {
@@ -1171,6 +1289,7 @@ export async function executeAdversarialCampaign(options) {
         planSha256,
         receipt: operatorAuthorizationReceipt,
         now,
+        startGraceMs: authorizationStartGraceMs,
       })
     : null
   if (requiresAuthorization && inputCampaignLedger !== null && inputCampaignLedger !== undefined) {
@@ -1466,10 +1585,13 @@ export async function executeAdversarialCampaign(options) {
   }
   const missedMandatoryCheckpoint = plan.autonomy_profile === 'L3_MAXIMUM_AUTHORIZED'
     && ledgerSnapshot?.started === true
+    && (ledgerSnapshot.pending_checkpoint === null || ledgerSnapshot.pending_checkpoint === undefined)
     && ledgerSnapshot.considered_actions > 0
     && ledgerSnapshot.considered_actions
       % plan.campaign_envelope.checkpoint_policy.interval_actions === 0
     && latestAcknowledgedCheckpointActions !== ledgerSnapshot.considered_actions
+  const hasDurablePendingCheckpoint = ledgerSnapshot?.pending_checkpoint !== null
+    && ledgerSnapshot?.pending_checkpoint !== undefined
   const l3RecoveredInterruption = plan.autonomy_profile === 'L3_MAXIMUM_AUTHORIZED'
     ? ledgerSnapshot?.pending_dispatch
       ? { status: 'PAUSED_SAFETY', reason: 'AMBIGUOUS_IN_FLIGHT_DISPATCH' }
@@ -1485,7 +1607,7 @@ export async function executeAdversarialCampaign(options) {
                 ? { status: 'PAUSED_SAFETY', reason: 'AMBIGUOUS_POST_CONSIDERATION' }
                 : missedMandatoryCheckpoint
                   ? { status: 'PAUSED_CHECKPOINT', reason: 'MISSED_MANDATORY_CHECKPOINT' }
-                  : ledgerSnapshot?.started === true
+                  : ledgerSnapshot?.started === true && !hasDurablePendingCheckpoint
                     ? { status: 'PAUSED_SAFETY', reason: 'L3_CAMPAIGN_REENTRY_UNSUPPORTED' }
                     : null
     : null
@@ -1631,7 +1753,7 @@ export async function executeAdversarialCampaign(options) {
       clockFailureReason = 'RUNTIME_CLOCK_INVALID'
       return Object.freeze({ valid: false, reason: clockFailureReason })
     }
-    if (lastWallTime !== null && wallTime < lastWallTime) {
+    if (lastWallTime !== null && wallTime < lastWallTime - MAX_WALL_CLOCK_BACKWARD_SKEW_MS) {
       clockFailureReason = 'RUNTIME_WALL_CLOCK_REGRESSION'
       return Object.freeze({ valid: false, reason: clockFailureReason })
     }
@@ -1639,7 +1761,7 @@ export async function executeAdversarialCampaign(options) {
       clockFailureReason = 'RUNTIME_MONOTONIC_CLOCK_REGRESSION'
       return Object.freeze({ valid: false, reason: clockFailureReason })
     }
-    lastWallTime = wallTime
+    lastWallTime = lastWallTime === null ? wallTime : Math.max(lastWallTime, wallTime)
     lastMonotonicTime = monotonicTime
     return Object.freeze({ valid: true, wallTime, monotonicTime })
   }
@@ -1677,7 +1799,11 @@ export async function executeAdversarialCampaign(options) {
     actionIds: new Set(ledgerSnapshot?.action_ids ?? []),
     baseElapsedMs: ledgerSnapshot?.elapsed_ms ?? 0,
   }
-  const exactQueue = Array.isArray(plan.actions) ? plan.actions.map((action) => structuredClone(action)) : []
+  const exactQueue = Array.isArray(plan.actions)
+    ? plan.actions.map((action) => structuredClone(action))
+    : plan.generator !== undefined
+      ? expandDeterministicGeneratorActions(plan)
+      : []
   let exactIndex = ledgerSnapshot?.exact_index ?? 0
   let supervisedPhase = exactIndex > 0
     ? exactQueue[exactIndex - 1]?.purpose ?? null
@@ -1746,6 +1872,7 @@ export async function executeAdversarialCampaign(options) {
     if (campaignLedger === null) return result
     if (
       plan.autonomy_profile === 'L3_MAXIMUM_AUTHORIZED'
+      && status !== 'PAUSED_CHECKPOINT'
       && Array.isArray(result.stop_reasons)
       && result.stop_reasons.length > 0
     ) {

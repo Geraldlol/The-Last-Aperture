@@ -16,6 +16,16 @@ final class CaptureSanitizer {
     private static final Pattern FIELD_NAME = Pattern.compile("[A-Za-z_$][A-Za-z0-9_$@.\\[\\]:-]{0,127}");
     private static final Pattern HEADER_NAME = Pattern.compile("[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}");
     private static final Pattern PATH_LITERAL = Pattern.compile("[A-Za-z][A-Za-z0-9_.-]{0,63}");
+    private static final Set<String> TEMPLATE_PLACEHOLDERS = Set.of(
+            "{hex}", "{integer}", "{segment}", "{uuid}", "{value}");
+    private static final Set<String> DEFAULT_PATH_LITERALS = Set.of(
+            "api", "auth", "callback", "login", "logout", "oauth", "session", "signin", "signout", "sso", "token");
+    private static final Pattern INTEGER_SEGMENT = Pattern.compile("-?[0-9]+");
+    private static final Pattern UUID_SEGMENT = Pattern.compile(
+            "(?i)[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}");
+    private static final Pattern HEX_SEGMENT = Pattern.compile("(?i)[0-9a-f]{16,}");
+    private static final Pattern OPAQUE_VALUE_SEGMENT = Pattern.compile("(?=.{20,}$)[A-Za-z0-9_-]+={0,2}");
+    private static final Pattern VERSION_SEGMENT = Pattern.compile("(?i)v[0-9]+");
     private static final Pattern VALUE_LIKE_NAME = Pattern.compile(
             "(?i)(?:[0-9]{6,}|[a-f0-9]{20,}|[a-z0-9_=-]{32,}|[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}|[0-9a-f]{8}-[0-9a-f-]{27,})");
 
@@ -73,6 +83,22 @@ final class CaptureSanitizer {
         return List.copyOf(normalized);
     }
 
+    static String classifyPathSegment(String segment, Set<String> literals) {
+        if (segment.isEmpty() || TEMPLATE_PLACEHOLDERS.contains(segment)) return segment;
+        if (INTEGER_SEGMENT.matcher(segment).matches()) return "{integer}";
+        if (UUID_SEGMENT.matcher(segment).matches()) return "{uuid}";
+        if (HEX_SEGMENT.matcher(segment).matches()) return "{hex}";
+        if (OPAQUE_VALUE_SEGMENT.matcher(segment).matches() || segment.indexOf('%') >= 0 || segment.indexOf('@') >= 0) {
+            return "{value}";
+        }
+        if (VERSION_SEGMENT.matcher(segment).matches()
+                || DEFAULT_PATH_LITERALS.contains(segment.toLowerCase(Locale.ROOT))
+                || (literals != null && literals.contains(segment))) {
+            return segment;
+        }
+        return "{segment}";
+    }
+
     static String templatePath(String rawPath, Set<String> literals) {
         String path = requireClean(rawPath, "request path");
         if (!path.startsWith("/")) throw new IllegalArgumentException("request path must start with /");
@@ -83,7 +109,7 @@ final class CaptureSanitizer {
             result.append('/');
             String segment = segments[i];
             if (segment.isEmpty()) continue;
-            result.append(literals.contains(segment) ? segment : "{value}");
+            result.append(classifyPathSegment(segment, literals));
             if (result.length() > MAX_PATH_LENGTH) {
                 throw new IllegalArgumentException("sanitized request path exceeds 2048 characters");
             }

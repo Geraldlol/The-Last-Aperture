@@ -39,6 +39,36 @@ test('approves an in-scope request target and derives the port', () => {
   assert.equal(approval.port, 443)
 })
 
+test('enforces path-scoped allow and deny rules on the full request URL', () => {
+  const pathScoped = {
+    program: { required_user_agent: 'BugBounty-acme' },
+    scope_rules: {
+      allow: [{ rule_id: 'allow-api', host_kind: 'exact', host: 'api.acme.example', path_prefix: '/api' }],
+      deny: [{ rule_id: 'deny-admin', host_kind: 'exact', host: 'api.acme.example', path_prefix: '/api/admin' }],
+    },
+  }
+  const allowed = approveRequestTarget({
+    request: { ...request, url: 'https://api.acme.example/api/orders/2' },
+    sealedScope: pathScoped,
+  })
+  assert.equal(allowed.refusal, null)
+  assert.equal(allowed.approval.ruleId, 'allow-api')
+
+  const outsidePath = approveRequestTarget({
+    request: { ...request, url: 'https://api.acme.example/public/health' },
+    sealedScope: pathScoped,
+  })
+  assert.equal(outsidePath.approval, null)
+  assert.equal(outsidePath.refusal.reason, 'candidate-unlisted')
+
+  const deniedPath = approveRequestTarget({
+    request: { ...request, url: 'https://api.acme.example/api/admin/users' },
+    sealedScope: pathScoped,
+  })
+  assert.equal(deniedPath.approval, null)
+  assert.equal(deniedPath.refusal.reason, 'explicit-deny-rule')
+})
+
 test('refuses an out-of-scope or denied host', () => {
   const outside = approveRequestTarget({
     request: { ...request, url: 'https://evil.example/x' }, sealedScope: sealedScope(),

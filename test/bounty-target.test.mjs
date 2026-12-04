@@ -41,9 +41,15 @@ test('classifies ipv4 and ipv6 hosts and unwraps ipv6 brackets', () => {
   assert.equal(six.target.host, '2001:db8::1')
 })
 
-test('normalizes dot segments in the path', () => {
+test('normalizes dot segments in the path including percent-encoded slashes and dots', () => {
   const result = canonicalizeCandidate('https://api.example.com/a/b/../../etc/passwd')
   assert.equal(result.target.path, '/etc/passwd')
+  const encodedSlash = canonicalizeCandidate('https://api.example.com/api/v1%2f..%2f..%2fadmin')
+  assert.equal(encodedSlash.target.path, '/admin')
+  const encodedBoth = canonicalizeCandidate('https://api.example.com/api/v1%2f%2e%2e%2f%2e%2e%2fadmin')
+  assert.equal(encodedBoth.target.path, '/admin')
+  const splitSegment = canonicalizeCandidate('https://api.example.com/api/admin%2fsecret/../users')
+  assert.equal(splitSegment.target.path, '/api/admin/users')
 })
 
 test('rejects non-http schemes', () => {

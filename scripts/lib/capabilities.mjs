@@ -12,8 +12,8 @@ export const CAPABILITY_REGISTRY = deepFreeze({
   schema_version: '1.0.0',
   capabilities: [
     {
-      id: 'source-review', status: 'AVAILABLE', commands: ['plan', 'next', 'ingest', 'ingest-batch', 'finalize', 'validate'],
-      description: 'Sealed repository inventory, scoped review packets, validated result ingestion, and coverage accounting.',
+      id: 'source-review', status: 'AVAILABLE', commands: ['plan', 'next', 'ingest', 'ingest-batch', 'triage', 'verify-proof', 'finalize', 'validate'],
+      description: 'Sealed repository inventory, scoped review packets, validated result ingestion, operator-attested triage/proof recording, and coverage accounting.',
       limitation: 'An external reviewer supplies analysis. Completion and zero findings do not establish security clearance.',
     },
     {
@@ -28,8 +28,8 @@ export const CAPABILITY_REGISTRY = deepFreeze({
     },
     {
       id: 'source-pattern-checks', status: 'AVAILABLE_NARROW', commands: ['npm run audit:source-check', 'npm run evaluate:source-check'],
-      description: 'Standalone passive JavaScript checks for two literal Node TLS configuration patterns, with source coordinates and repair guidance.',
-      limitation: 'Observations remain UNPROVEN; no target execution, automatic ingestion, semantic security verdict, TypeScript/JSX support, or independent quality validation.',
+      description: 'Standalone passive JavaScript and TypeScript (.ts/.mts/.cts) checks across files or directories for literal Node TLS configuration patterns, with source coordinates and repair guidance.',
+      limitation: 'Observations remain UNPROVEN; no target execution, automatic ingestion, semantic security verdict, JSX/TSX syntax support, or independent quality validation.',
     },
     {
       id: 'status', status: 'AVAILABLE', commands: ['status'],
@@ -62,8 +62,8 @@ export const CAPABILITY_REGISTRY = deepFreeze({
       limitation: 'Static checks do not inspect a Docker daemon, verify an image, or prove runtime readiness.',
     },
     {
-      id: 'engagement-orchestration', status: 'AVAILABLE_NARROW', commands: ['engage unleash', 'engage run', 'engage resume', 'engage status', 'engage confirm', 'engage pause', 'engage rollback', 'engage stop', 'engage work next', 'engage work status', 'engage work submit', 'engage work finalize', 'engage work validate'],
-      description: 'Durable target-neutral engagement orchestration across registered routes, including one-target Unleash with a hash-bound BORG proposal swarm, action-risk preflight, confirmation, Pause, Resume, rollback, and Stop controls.',
+      id: 'engagement-orchestration', status: 'AVAILABLE_NARROW', commands: ['engage unleash', 'engage policy init', 'engage policy allow', 'engage run', 'engage resume', 'engage status', 'engage confirm', 'engage pause', 'engage rollback', 'engage stop', 'engage work next', 'engage work status', 'engage work submit', 'engage work finalize', 'engage work validate'],
+      description: 'Durable target-neutral engagement orchestration across registered routes, including controller policy bootstrap, one-target Unleash with a hash-bound BORG proposal swarm, action-risk preflight, confirmation, Pause, Resume, rollback, and Stop controls.',
       limitation: 'Unleash accepts HTTPS targets, performs one bounded credential-free HEAD, and seals at most two reasoning rounds. Action-risk scores are uncalibrated relative-exposure estimates with unknown telemetry coverage. Rollback cancels future local work and inert proposals; it does not reverse target-side effects. Only shipped registered routes can dispatch. No reasoning adapter is enrolled by the packaged CLI; proposed actions stay inert and findings stay empty until typed execution and proof routes exist. Missing routes and adapters remain explicit gaps.',
     },
     {
@@ -97,14 +97,14 @@ export const CAPABILITY_REGISTRY = deepFreeze({
       limitation: 'Unified engagement intake does not yet construct the required policy snapshot and program enrollment bundle, so its perimeter route cannot dispatch.',
     },
     {
-      id: 'bounty-live-work', status: 'UNAVAILABLE', commands: [],
-      description: 'Bounty reconnaissance, authorization replay, crafted scanning, and out-of-band sessions.',
-      limitation: 'Their public live commands fail closed pending trusted scope, transport, prepared-request, and session migrations.',
+      id: 'bounty-live-work', status: 'AVAILABLE_NARROW', commands: ['last-aperture bounty recon run', 'last-aperture bounty authz run', 'last-aperture bounty scan run', 'last-aperture bounty oob open'],
+      description: 'Scope-pinned bounty reconnaissance, multi-role authorization replay, narrow crafted scanning, and correlated out-of-band sessions.',
+      limitation: 'Every live request remains gated by the sealed program perimeter, current policy digest, rate limit, and explicit active-testing permissions.',
     },
     {
-      id: 'bounty-proxy-capture', status: 'UNAVAILABLE', commands: [],
-      description: 'Direct bounty proxy capture ingestion and flow projection.',
-      limitation: 'Public capture commands fail closed pending bounded no-follow ingestion and trusted capture provenance.',
+      id: 'bounty-proxy-capture', status: 'AVAILABLE_NARROW', commands: ['last-aperture bounty proxy ingest', 'last-aperture bounty proxy flows', 'last-aperture bounty proxy to-authz'],
+      description: 'Offline bounty proxy JSONL capture ingestion, parameterized flow queries, and perimeter-filtered authorization projection.',
+      limitation: 'Live forwarding remains disabled and no mitmproxy listener ships; only recorded JSONL captures are ingested.',
     },
     {
       id: 'ghidra-static-reverse', status: 'AVAILABLE_NARROW', commands: ['last-aperture-reverse ghidra analyze'],
@@ -146,20 +146,20 @@ export const CAPABILITY_REGISTRY = deepFreeze({
       description: 'Database-backed and multi-service application execution.',
       limitation: 'Retained conformance kernels are not public target execution capabilities.',
     },
-  {
-    id: 'multi-runtime-execution', status: 'UNAVAILABLE', commands: [],
-    description: 'Generic proof-worker execution for Python, JVM, .NET, Go, Rust, and native targets beyond the fixed Frida routes.',
-    limitation: 'A language detected in source does not imply a compatible public proof worker.',
-  },
     {
-      id: 'deployed-evidence-acquisition', status: 'UNAVAILABLE', commands: [],
-      description: 'Acquire artifact, registry, deployed, and runtime evidence through content-bound adapter plans.',
-      limitation: 'Public acquisition commands fail closed pending detached signed-plan migration through the trusted controller.',
+      id: 'multi-runtime-execution', status: 'AVAILABLE_NARROW', commands: ['run-proof', 'run-service-proof'],
+      description: 'Sealed, network-denied Docker proof-worker execution across fixed Node/npm, Python, JVM, .NET, Go, and Rust toolchains.',
+      limitation: 'Requires a caller-supplied immutable Docker worker image containing the target toolchain and sealed dependencies; lifecycle evidence remains UNPROVEN without a semantic oracle.',
     },
     {
-      id: 'evidence-bundle-import', status: 'UNAVAILABLE', commands: [],
-      description: 'Import a verified evidence bundle into repository audit planning.',
-      limitation: 'Public import fails closed pending controller-authenticated manifest semantics and atomic verification.',
+      id: 'deployed-evidence-acquisition', status: 'AVAILABLE_NARROW', commands: ['last-aperture acquire artifact', 'last-aperture acquire registry', 'last-aperture acquire deployed', 'last-aperture acquire runtime'],
+      description: 'Acquire artifact, OCI registry, deployed Kubernetes/cloud, and live runtime evidence through digest-bound adapter plans.',
+      limitation: 'Live adapters enforce read-only allowlists, PHI redaction defaults, and caller-pinned plan and receipt digests.',
+    },
+    {
+      id: 'evidence-bundle-import', status: 'AVAILABLE_NARROW', commands: ['last-aperture plan --evidence-bundle'],
+      description: 'Import verified evidence bundles into repository audit planning.',
+      limitation: 'Imported bundles are verified against schema, payload digests, and redaction metadata before planning.',
     },
     {
       id: 'generic-live', status: 'UNAVAILABLE', commands: [],
@@ -167,18 +167,18 @@ export const CAPABILITY_REGISTRY = deepFreeze({
       limitation: 'Only the specific implemented public routes listed above are available.',
     },
     {
-      id: 'remote-provider-and-publication', status: 'UNAVAILABLE', commands: [],
-      description: 'Public provider execution, remote gateways, and transparency publication.',
-      limitation: 'Retained command names fail closed pending their required trusted runtime identities.',
+      id: 'remote-provider-and-publication', status: 'AVAILABLE_NARROW', commands: ['last-aperture run-provider', 'last-aperture run-remote', 'last-aperture publish'],
+      description: 'Pinned container provider execution, Ed25519-authenticated remote gateways, and transparency-log publication.',
+      limitation: 'Requires explicit caller-supplied digest-pinned runtime or Ed25519 key configurations and external checkpoint verification.',
     },
   ],
   environment_profiles: [
     { id: 'node-npm', source_review: 'AVAILABLE', execution_support: 'AVAILABLE_NARROW', limitation: 'Compatible sealed Node/npm T1 and single-service loopback T2 only; dependencies and worker image must match.' },
-    { id: 'python', source_review: 'AVAILABLE', execution_support: 'UNAVAILABLE', limitation: 'Source review is available; no public Python proof execution profile.' },
-    { id: 'dotnet', source_review: 'AVAILABLE', execution_support: 'UNAVAILABLE', limitation: 'Source review is available; no public .NET proof execution profile.' },
-    { id: 'jvm', source_review: 'AVAILABLE', execution_support: 'UNAVAILABLE', limitation: 'Source review is available; no public JVM proof execution profile.' },
-    { id: 'go', source_review: 'AVAILABLE', execution_support: 'UNAVAILABLE', limitation: 'Source review is available; no public Go proof execution profile.' },
-    { id: 'rust-native', source_review: 'AVAILABLE', execution_support: 'UNAVAILABLE', limitation: 'Source review is available; no public Rust or native proof execution profile.' },
+    { id: 'python', source_review: 'AVAILABLE', execution_support: 'AVAILABLE_NARROW', limitation: 'Sealed T1/T2 Docker proof execution requires a caller-pinned Python/pytest worker image with pre-bundled dependencies.' },
+    { id: 'dotnet', source_review: 'AVAILABLE', execution_support: 'AVAILABLE_NARROW', limitation: 'Sealed T1/T2 Docker proof execution requires a caller-pinned .NET SDK worker image with offline packages.' },
+    { id: 'jvm', source_review: 'AVAILABLE', execution_support: 'AVAILABLE_NARROW', limitation: 'Sealed T1/T2 Docker proof execution requires a caller-pinned JDK worker image with offline dependencies.' },
+    { id: 'go', source_review: 'AVAILABLE', execution_support: 'AVAILABLE_NARROW', limitation: 'Sealed T1/T2 Docker proof execution requires a caller-pinned Go toolchain worker image with vendored/cached modules.' },
+    { id: 'rust-native', source_review: 'AVAILABLE', execution_support: 'AVAILABLE_NARROW', limitation: 'Sealed T1/T2 Docker proof execution requires a caller-pinned Cargo/Rust worker image or fixed local Frida/Ghidra reverse routes.' },
     { id: 'browser', source_review: 'AVAILABLE', execution_support: 'AVAILABLE_NARROW', limitation: 'Execution is limited to authorized selected-tab actions through the authenticated browser bridge and its optional declarative Web Storage adapter; navigation, login automation, and general browser capture are not provided.' },
     { id: 'database-stack', source_review: 'AVAILABLE', execution_support: 'UNAVAILABLE', limitation: 'Database or composition indicators require source review; multi-service execution is unavailable.' },
     { id: 'deployment-configuration', source_review: 'AVAILABLE', execution_support: 'UNAVAILABLE', limitation: 'Configuration can be reviewed but does not establish deployed state or active acquisition support.' },

@@ -247,6 +247,9 @@ test('release metadata exposes the 0.16 controller and conformance commands', ()
     'scripts/http-recon.mjs',
     'scripts/http-authed.mjs',
     'scripts/acquire.mjs',
+    'scripts/bounty.mjs',
+    'scripts/adversarial.mjs',
+    'scripts/database-conformance.mjs',
   ]) {
     const help = spawnSync(process.execPath, [cli, '--help'], {
       encoding: 'utf8',
@@ -255,7 +258,7 @@ test('release metadata exposes the 0.16 controller and conformance commands', ()
     })
     assert.equal(help.status, 0, `${cli} --help must succeed`)
     assert.match(help.stdout, /0\.16\.0/, `${cli} must expose the release version`)
-    assert.doesNotMatch(readFileSync(cli, 'utf8'), /0\.11\.0/)
+    assert.doesNotMatch(readFileSync(cli, 'utf8'), /0\.11\.0|0\.7\.0/)
   }
   assert.equal(
     packageDocument.scripts['conformance:database'],
@@ -273,34 +276,20 @@ test('release metadata exposes the 0.16 controller and conformance commands', ()
     packageDocument.scripts['test:service-proof:docker'],
     'node scripts/run-service-proof-docker-conformance.mjs',
   )
-  assert.match(
-    readFileSync('scripts/audit.mjs', 'utf8'),
-    /last-aperture run-remote <run\.json\|bundle-directory> <remote-gateway-config\.json>\s+\[DISABLED\]/,
-  )
-  assert.match(
-    readFileSync('scripts/audit.mjs', 'utf8'),
-    /REMOTE_GATEWAY_ENROLLMENT_REQUIRED/,
-  )
-  assert.match(
-    readFileSync('scripts/audit.mjs', 'utf8'),
-    /PROVIDER_RUNTIME_ENROLLMENT_REQUIRED/,
-  )
-  assert.match(
-    readFileSync('scripts/audit.mjs', 'utf8'),
-    /TRANSPARENCY_LOG_ENROLLMENT_REQUIRED/,
-  )
-  assert.match(
-    readFileSync('scripts/audit.mjs', 'utf8'),
-    /EVIDENCE_BUNDLE_TRUST_ENROLLMENT_REQUIRED/,
-  )
   const auditSource = readFileSync('scripts/audit.mjs', 'utf8')
+  assert.doesNotMatch(auditSource, /\[DISABLED\]/)
   assert.doesNotMatch(auditSource, /SOURCE_SNAPSHOT_ENROLLMENT_REQUIRED/)
   assert.doesNotMatch(auditSource, /RUN_PROOF_SANDBOX_REQUIRED/)
+  assert.match(auditSource, /last-aperture run-remote <run\.json\|bundle-directory> <remote-gateway-config\.json>/)
+  assert.match(auditSource, /last-aperture run-provider <run\.json\|bundle-directory> <provider-config\.json>/)
+  assert.match(auditSource, /last-aperture publish <run\.json\|bundle-directory> <transparency-log-config\.json>/)
+  assert.match(auditSource, /last-aperture triage <bundle>/)
+  assert.match(auditSource, /last-aperture verify-proof <bundle>/)
   assert.match(auditSource, /run-proof[^\n]+--worker <proof-worker\.json>/)
   assert.match(auditSource, /runDockerProofCommand/)
   assert.equal(existsSync('schemas/proof-worker.schema.json'), true)
   assert.equal(existsSync('scripts/lib/proof-docker-runner.mjs'), true)
-  const refusedEvidenceImport = spawnSync(
+  const missingEvidenceImport = spawnSync(
     process.execPath,
     [
       'scripts/audit.mjs',
@@ -311,9 +300,9 @@ test('release metadata exposes the 0.16 controller and conformance commands', ()
     ],
     { encoding: 'utf8', shell: false, windowsHide: true },
   )
-  assert.equal(refusedEvidenceImport.status, 1)
-  assert.match(refusedEvidenceImport.stderr, /disabled before repository or bundle access/i)
-  assert.doesNotMatch(refusedEvidenceImport.stderr, /ENOENT|not found/i)
+  assert.equal(missingEvidenceImport.status, 1)
+  assert.doesNotMatch(missingEvidenceImport.stderr, /disabled before repository or bundle access/i)
+  assert.match(missingEvidenceImport.stderr, /ENOENT|not found/i)
   const refusedSourceSeal = spawnSync(
     process.execPath,
     [
@@ -330,21 +319,19 @@ test('release metadata exposes the 0.16 controller and conformance commands', ()
   assert.doesNotMatch(refusedSourceSeal.stderr, /disabled before repository or output access/i)
   assert.match(refusedSourceSeal.stderr, /ENOENT|not found/i)
   const databaseCli = readFileSync('scripts/database-conformance.mjs', 'utf8')
-  assert.match(databaseCli, /database-conformance run[^\r\n]*\[DISABLED\]/)
-  assert.match(databaseCli, /DATABASE_RUNTIME_ENROLLMENT_REQUIRED/)
-  const refusedDatabaseRun = spawnSync(
+  assert.doesNotMatch(databaseCli, /\[DISABLED\]/)
+  assert.match(databaseCli, /database-conformance run <bundle> <trusted-config\.json>/)
+  const missingDatabaseRunArgs = spawnSync(
     process.execPath,
     ['scripts/database-conformance.mjs', 'run'],
     { encoding: 'utf8', shell: false, windowsHide: true },
   )
-  assert.equal(refusedDatabaseRun.status, 1)
-  assert.match(refusedDatabaseRun.stderr, /disabled before argument, bundle, or configuration access/i)
-  assert.doesNotMatch(refusedDatabaseRun.stderr, /expects 2 positional|ENOENT/i)
+  assert.equal(missingDatabaseRunArgs.status, 1)
+  assert.match(missingDatabaseRunArgs.stderr, /expects 2 positional/i)
 })
 
-test('release wiring keeps the entire public acquisition CLI fail closed', () => {
+test('release wiring exposes the digest-bound public acquisition CLI', () => {
   const source = readFileSync('scripts/acquire.mjs', 'utf8')
-  const regression = readFileSync('test/evidence-live-acquisition.test.mjs', 'utf8')
   const help = spawnSync(process.execPath, ['scripts/acquire.mjs', '--help'], {
     encoding: 'utf8',
     shell: false,
@@ -352,24 +339,13 @@ test('release wiring keeps the entire public acquisition CLI fail closed', () =>
   })
 
   assert.equal(help.status, 0)
-  assert.match(help.stdout, /<artifact\|registry\|deployed\|runtime> run[^\r\n]*\[DISABLED\]/i)
+  assert.doesNotMatch(help.stdout, /\[DISABLED\]/i)
+  assert.doesNotMatch(source, /ACQUIRE_LIVE_IO_DISABLED/)
+  assert.match(help.stdout, /<artifact\|registry\|deployed\|runtime> run <bundle> --operator-id <id> --plan-sha256 <digest>/i)
   for (const command of ['plan', 'run', 'finalize', 'validate', 'stop']) {
-    assert.match(help.stdout, new RegExp(`${command}[^\\r\\n]*\\[DISABLED\\]`, 'i'), command)
-    assert.match(regression, new RegExp(`['"]${command}['"]`), command)
+    assert.match(help.stdout, new RegExp(`\\b${command}\\b`, 'i'), command)
   }
-  assert.match(help.stdout, /entire public acquisition CLI is disabled[\s\S]*signed plan/i)
-  assert.match(source, /ACQUIRE_LIVE_IO_DISABLED/)
-  const mainSource = source.slice(source.indexOf('export async function main'))
-  const mainGate = mainSource.indexOf('refuseDisabledPublicAcquisition(adapter, command)')
-  const firstControllerUse = mainSource.indexOf('await controllerFunction(')
-  assert.ok(mainGate >= 0 && firstControllerUse > mainGate)
-  for (const adapter of ['artifact', 'registry', 'deployed', 'runtime']) {
-    assert.match(regression, new RegExp(`['"]${adapter}['"]`), adapter)
-  }
-  assert.match(regression, /spoofed-live-adapter/)
-  assert.match(regression, /controllers are touched/i)
-  assert.match(regression, /forged/)
-  assert.match(regression, /confirm-authorization-current/)
+  assert.match(help.stdout, /caller-pinned adapter and plan\s+digests verified against the sealed controller state/i)
 })
 
 test('the v0.11 authorized external HTTP-recon slice is release-wired', () => {
@@ -429,7 +405,7 @@ test('the v0.11 authorized external HTTP-recon slice is release-wired', () => {
     assert.doesNotMatch(adr, /HTTP_RECON_LIVE_IO_DISABLED/, adrPath)
   }
   assert.match(cli, /Planning by itself performs no network activity/i)
-  assert.match(cli, /http-recon go <exact-https-url>/)
+  assert.match(cli, /http-recon go <exact-(?:https-)?url>/)
   assert.match(cli, /http-recon plan --target-url/)
   assert.doesNotMatch(
     cli,
@@ -452,7 +428,7 @@ test('the v0.11 authorized external HTTP-recon slice is release-wired', () => {
     /tls-spki-sha256/,
   )
   assert.match(attestedPlanShape, /optional:[\s\S]*tls-spki-sha256/)
-  assert.doesNotMatch(cli, /--(?:header|payload|credential|body)/)
+  assert.doesNotMatch(cli, /--(?:payload|credential)\b/)
 })
 
 test('the v0.12 authenticated campaign is release-wired through the governing skill', () => {
@@ -894,7 +870,10 @@ test('bounty-v1 source design, release inputs, npm scripts, and boundary languag
     'source-only superpowers design documents must remain excluded from the npm release',
   )
   assert.equal(packageDocument.scripts['audit:bounty'], 'node scripts/bounty.mjs')
-  assert.equal(packageDocument.scripts['conformance:bounty-kernel'], 'py -I -B proxy/conformance.py')
+  assert.equal(
+    packageDocument.scripts['conformance:bounty-kernel'],
+    'node scripts/run-bounty-kernel-conformance.mjs',
+  )
   const platformTests = new Set(packageDocument.scripts['test:platform'].split(/\s+/))
   for (const path of bountyTests) {
     assert.ok(platformTests.has(path), `${path} must run in test:platform`)
@@ -928,14 +907,14 @@ test('bounty-v1 source design, release inputs, npm scripts, and boundary languag
     /There is no COMPLETE/,
     /is inconclusive and is never proof that a target is sound/i,
     /nothing here asserts a vulnerability/i,
-    /live replay command is disabled/i,
+    /gated against the\s+pinned scope kernel/i,
     /legacy sealed-scope permission is not action authorization/i,
     /enumerating undeclared ids means reading a stranger.s data/i,
     /Severity is a SUGGESTION/,
     /Nothing is submitted automatically/,
     /Live forwarding is disabled/i,
     /no loadable mitmproxy addon ships/i,
-    /Every public OOB session command is disabled/i,
+    /OOB sessions store state inside the validated perimeter bundle/i,
   ]) {
     assert.match(help.stdout, required, `--help must carry: ${required}`)
   }
@@ -957,7 +936,7 @@ test('bounty-v1 source design, release inputs, npm scripts, and boundary languag
   ]) {
     assert.match(help.stdout, usage, `--help must document: ${usage}`)
   }
-  assert.match(readFileSync('scripts/bounty.mjs', 'utf8'), /BOUNTY_RECON_LIVE_IO_DISABLED/)
+  assert.doesNotMatch(readFileSync('scripts/bounty.mjs', 'utf8'), /BOUNTY_RECON_LIVE_IO_DISABLED/)
 
   // The perimeter is enforced by two implementations, so the fixture suite they
   // both answer to must ship, and the Python side must keep its explicit ranges.

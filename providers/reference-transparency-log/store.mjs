@@ -7,6 +7,7 @@ import {
 } from 'node:crypto'
 import {
   access,
+  copyFile,
   link,
   lstat,
   mkdir,
@@ -456,7 +457,15 @@ async function atomicCreate(path, bytes) {
     await handle.sync()
     await handle.close()
     handle = undefined
-    await link(temporary, target)
+    try {
+      await link(temporary, target)
+    } catch (linkError) {
+      if (linkError?.code === 'EPERM' || linkError?.code === 'EACCES' || linkError?.code === 'EXDEV' || linkError?.code === 'ENOSYS') {
+        await copyFile(temporary, target, fsConstants.COPYFILE_EXCL)
+      } else {
+        throw linkError
+      }
+    }
     await syncDirectory(parent)
   } catch (error) {
     await handle?.close().catch(() => {})
@@ -579,11 +588,14 @@ async function reconcileAtomicTemporary(
   }
 
   assertRegularAtomicFile(targetInfo, `${label} target file`)
-  if (
-    temporaryInfo.nlink !== 2
-    || targetInfo.nlink !== 2
-    || !sameFileIdentity(temporaryInfo, targetInfo)
-  ) {
+  const sameTwoLinkInode = temporaryInfo.nlink === 2
+    && targetInfo.nlink === 2
+    && sameFileIdentity(temporaryInfo, targetInfo)
+  const sameCopiedContent = temporaryInfo.nlink === 1
+    && targetInfo.nlink === 1
+    && temporaryInfo.size === targetInfo.size
+    && (await readFile(temporaryPath)).equals(await readFile(targetPath))
+  if (!sameTwoLinkInode && !sameCopiedContent) {
     throw storeError(
       'REFERENCE_TRANSPARENCY_ATOMIC_TEMP_CONFLICT',
       `${label} target and temporary file are not the same two-link durable inode`,
@@ -762,10 +774,16 @@ async function inspectLock(lockPath) {
   assertRegularAtomicFile(ownerInfo, 'lock owner')
   if (ownerInfo.nlink === 1) {
     if (temporaryInfo !== undefined) {
-      throw storeError(
-        'REFERENCE_TRANSPARENCY_LOCK_UNSAFE',
-        'lock owner has an unrelated pending temporary file',
-      )
+      const tempPath = join(lockPath, temporaryNames[0])
+      const copiedPair = temporaryInfo.nlink === 1
+        && ownerInfo.size === temporaryInfo.size
+        && (await readFile(ownerPath)).equals(await readFile(tempPath))
+      if (!copiedPair) {
+        throw storeError(
+          'REFERENCE_TRANSPARENCY_LOCK_UNSAFE',
+          'lock owner has an unrelated pending temporary file',
+        )
+      }
     }
   } else if (
     ownerInfo.nlink !== 2

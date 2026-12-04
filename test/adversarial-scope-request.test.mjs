@@ -158,18 +158,29 @@ test('scope decisions are controller-current and expire before they can change s
   )
 
   const decision = operatorDecision(request)
-  assert.equal(decision.valid_until, '2026-09-03T09:10:00.000Z')
+  assert.equal(decision.valid_until, '2026-09-04T09:05:00.000Z')
   assert.throws(
     () => resolveAdversarialScopeRequest({
       request,
       decision,
-      now: '2026-09-03T09:10:00.001Z',
+      now: '2026-09-04T09:05:00.001Z',
     }),
     (error) => error.code === 'ADVERSARIAL_SCOPE_DECISION_EXPIRED',
   )
 
+  const fiveMinuteDecision = operatorDecision(request, { maxAgeMs: 5 * 60 * 1000 })
+  assert.equal(fiveMinuteDecision.valid_until, '2026-09-03T09:10:00.000Z')
+  assert.throws(
+    () => verifyAdversarialScopeDecision({
+      request,
+      decision,
+      maxAgeMs: 5 * 60 * 1000,
+    }),
+    (error) => error.code === 'ADVERSARIAL_SCOPE_DECISION_WINDOW_INVALID',
+  )
+
   const forgedWindow = structuredClone(decision)
-  forgedWindow.valid_until = '2026-09-03T10:10:00.000Z'
+  forgedWindow.valid_until = '2026-09-05T10:10:00.000Z'
   assert.throws(
     () => verifyAdversarialScopeDecision({ request, decision: forgedWindow }),
     (error) => error.code === 'ADVERSARIAL_SCOPE_DECISION_WINDOW_INVALID',

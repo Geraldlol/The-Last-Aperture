@@ -298,21 +298,59 @@ export async function executeHttpAuthedInjectedFetch(command, suppliedRuntime = 
     }
     return fields
   }
+  const BROWSER_DECODED_ENCODINGS = new Set([
+    'identity',
+    'gzip',
+    'x-gzip',
+    'deflate',
+    'br',
+    'zstd',
+  ])
+  const isBrowserDecodedContentEncoding = (rawValue) => {
+    const tokens = String(rawValue ?? '')
+      .split(',')
+      .map((part) => part.trim().toLowerCase())
+      .filter(Boolean)
+    return tokens.length > 0 && tokens.every((token) => BROWSER_DECODED_ENCODINGS.has(token))
+  }
   const safeHeaderNames = (headers) => {
     const names = new Set()
     const retained = new Set([
+      'accept-ranges',
+      'age',
       'allow',
       'cache-control',
+      'connection',
       'content-encoding',
       'content-length',
+      'content-security-policy',
+      'content-security-policy-report-only',
       'content-type',
+      'cross-origin-embedder-policy',
+      'cross-origin-opener-policy',
+      'cross-origin-resource-policy',
+      'date',
       'etag',
+      'expires',
       'last-modified',
       'link',
       'location',
+      'permissions-policy',
+      'pragma',
+      'referrer-policy',
       'retry-after',
+      'server',
       'set-cookie',
+      'strict-transport-security',
+      'trailer',
+      'transfer-encoding',
+      'vary',
+      'via',
+      'warning',
       'www-authenticate',
+      'x-content-type-options',
+      'x-frame-options',
+      'x-xss-protection',
     ])
     for (const [name] of headers) names.add(retained.has(name) ? name : 'other')
     return [...names].sort()
@@ -320,8 +358,15 @@ export async function executeHttpAuthedInjectedFetch(command, suppliedRuntime = 
   const transientHeaders = (headers) => {
     const encoder = new TextEncoder()
     const fields = []
-    for (const [name, value] of headers) {
+    for (const [name, rawValue] of headers) {
       if (!OBSERVABLE_RESPONSE_HEADERS.has(name)) continue
+      // WhatWG fetch() in the browser transparently decompresses standard content
+      // encodings (gzip/deflate/br/zstd) while retaining the original header.
+      // Normalize browser-decoded content-encoding to 'identity' so downstream
+      // observers never treat already-decoded bytes as still compressed.
+      const value = name === 'content-encoding' && isBrowserDecodedContentEncoding(rawValue)
+        ? 'identity'
+        : rawValue
       const valueBytes = encoder.encode(value)
       try {
         fields.push({ name, value_base64: bytesToBase64(valueBytes) })
@@ -416,6 +461,49 @@ export async function executeHttpAuthedInjectedFetch(command, suppliedRuntime = 
       'x-original-uri', 'x-original-url', 'x-rewrite-uri', 'x-rewrite-url',
       'x-red-team-audit-pairing', 'x-red-team-audit-session',
     ])
+    const validSource = (() => {
+      const src = adapter?.source
+      if (!isObject(src) || !isObject(src.extraction)) return false
+      if (src.type === 'WEB_STORAGE') {
+        return exactKeys(src, ['type', 'area', 'key', 'extraction'])
+          && ['LOCAL', 'SESSION'].includes(src.area)
+          && typeof src.key === 'string'
+          && src.key.length >= 1
+          && src.key.length <= 256
+          && !/[\u0000-\u001f\u007f]/u.test(src.key)
+      }
+      if (src.type === 'COOKIE') {
+        const keyProp = Object.hasOwn(src, 'key') ? 'key' : (Object.hasOwn(src, 'name') ? 'name' : null)
+        if (keyProp === null || !exactKeys(src, ['type', keyProp, 'extraction'])) return false
+        const cookieName = src[keyProp]
+        return typeof cookieName === 'string'
+          && /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$/u.test(cookieName)
+      }
+      if (src.type === 'DOM_META') {
+        const keyProp = Object.hasOwn(src, 'key') ? 'key' : (Object.hasOwn(src, 'name') ? 'name' : null)
+        if (keyProp === null) return false
+        const expected = src.attribute === undefined
+          ? ['type', keyProp, 'extraction']
+          : ['type', keyProp, 'attribute', 'extraction']
+        if (!exactKeys(src, expected)) return false
+        const metaName = src[keyProp]
+        if (
+          typeof metaName !== 'string'
+          || metaName.length < 1
+          || metaName.length > 256
+          || /[\u0000-\u001f\u007f]/u.test(metaName)
+        ) return false
+        if (src.attribute !== undefined) {
+          if (
+            typeof src.attribute !== 'string'
+            || !/^[A-Za-z][A-Za-z0-9_:-]{0,63}$/u.test(src.attribute)
+            || /^on/iu.test(src.attribute)
+          ) return false
+        }
+        return true
+      }
+      return false
+    })()
     if (
       !exactKeys(adapter, [
         'schema_version', 'kind', 'adapter_id', 'source', 'carrier',
@@ -424,14 +512,7 @@ export async function executeHttpAuthedInjectedFetch(command, suppliedRuntime = 
       || adapter.schema_version !== '1.0.0'
       || adapter.kind !== 'last-aperture/page-session-adapter'
       || !/^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$/u.test(adapter.adapter_id ?? '')
-      || !exactKeys(adapter.source, ['type', 'area', 'key', 'extraction'])
-      || adapter.source.type !== 'WEB_STORAGE'
-      || !['LOCAL', 'SESSION'].includes(adapter.source.area)
-      || typeof adapter.source.key !== 'string'
-      || adapter.source.key.length < 1
-      || adapter.source.key.length > 256
-      || /[\u0000-\u001f\u007f]/u.test(adapter.source.key)
-      || !isObject(adapter.source.extraction)
+      || !validSource
       || !exactKeys(adapter.carrier, [
         'type', 'name', ...(adapter.carrier?.prefix === undefined ? [] : ['prefix']),
       ])
@@ -523,20 +604,91 @@ export async function executeHttpAuthedInjectedFetch(command, suppliedRuntime = 
     return adapter
   }
   const readSessionValue = (adapter, runtime) => {
-    const storage = adapter.source.area === 'LOCAL'
-      ? (runtime.localStorage ?? globalThis.localStorage)
-      : (runtime.sessionStorage ?? globalThis.sessionStorage)
-    if (storage === null || typeof storage?.getItem !== 'function') {
-      adapterFailure('HTTP_AUTHED_BROWSER_SESSION_ADAPTER_SOURCE_UNAVAILABLE', 'the declared web storage source is unavailable')
-    }
     let raw
-    try {
-      raw = storage.getItem(adapter.source.key)
-    } catch {
-      adapterFailure('HTTP_AUTHED_BROWSER_SESSION_ADAPTER_SOURCE_UNAVAILABLE', 'the declared web storage source is unavailable')
+    if (adapter.source.type === 'WEB_STORAGE') {
+      const storage = adapter.source.area === 'LOCAL'
+        ? (runtime.localStorage ?? globalThis.localStorage)
+        : (runtime.sessionStorage ?? globalThis.sessionStorage)
+      if (storage === null || typeof storage?.getItem !== 'function') {
+        adapterFailure('HTTP_AUTHED_BROWSER_SESSION_ADAPTER_SOURCE_UNAVAILABLE', 'the declared web storage source is unavailable')
+      }
+      try {
+        raw = storage.getItem(adapter.source.key)
+      } catch {
+        adapterFailure('HTTP_AUTHED_BROWSER_SESSION_ADAPTER_SOURCE_UNAVAILABLE', 'the declared web storage source is unavailable')
+      }
+    } else if (adapter.source.type === 'COOKIE') {
+      const cookieKey = adapter.source.key ?? adapter.source.name
+      let cookieHeader
+      try {
+        cookieHeader = typeof runtime.cookie === 'string'
+          ? runtime.cookie
+          : (runtime.document ?? globalThis.document)?.cookie
+      } catch {
+        adapterFailure('HTTP_AUTHED_BROWSER_SESSION_ADAPTER_SOURCE_UNAVAILABLE', 'the declared cookie source is unavailable')
+      }
+      if (typeof cookieHeader !== 'string') {
+        adapterFailure('HTTP_AUTHED_BROWSER_SESSION_ADAPTER_SOURCE_UNAVAILABLE', 'the declared cookie source is unavailable')
+      }
+      for (const pair of cookieHeader.split(';')) {
+        const trimmed = pair.trim()
+        if (!trimmed) continue
+        const eq = trimmed.indexOf('=')
+        if (eq < 0) continue
+        const candidateName = trimmed.slice(0, eq).trim()
+        if (candidateName === cookieKey) {
+          raw = trimmed.slice(eq + 1).trim()
+          if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+            raw = raw.slice(1, -1)
+          }
+          break
+        }
+      }
+    } else if (adapter.source.type === 'DOM_META') {
+      const metaKey = adapter.source.key ?? adapter.source.name
+      const attrName = adapter.source.attribute ?? 'content'
+      const doc = runtime.document ?? globalThis.document
+      if (!doc || typeof doc !== 'object') {
+        adapterFailure('HTTP_AUTHED_BROWSER_SESSION_ADAPTER_SOURCE_UNAVAILABLE', 'the declared DOM meta source is unavailable')
+      }
+      try {
+        let matched = null
+        if (typeof doc.getElementsByTagName === 'function') {
+          const elements = doc.getElementsByTagName('meta')
+          for (const el of Array.from(elements ?? [])) {
+            const nameAttr = typeof el?.getAttribute === 'function' ? el.getAttribute('name') : el?.name
+            if (nameAttr === metaKey) {
+              matched = el
+              break
+            }
+          }
+        } else if (typeof doc.querySelectorAll === 'function') {
+          const elements = doc.querySelectorAll('meta')
+          for (const el of Array.from(elements ?? [])) {
+            const nameAttr = typeof el?.getAttribute === 'function' ? el.getAttribute('name') : el?.name
+            if (nameAttr === metaKey) {
+              matched = el
+              break
+            }
+          }
+        } else if (typeof doc.querySelector === 'function') {
+          const escaped = metaKey.replaceAll('\\', '\\\\').replaceAll('"', '\\"')
+          matched = doc.querySelector(`meta[name="${escaped}"]`)
+        } else {
+          adapterFailure('HTTP_AUTHED_BROWSER_SESSION_ADAPTER_SOURCE_UNAVAILABLE', 'the declared DOM meta source is unavailable')
+        }
+        if (matched !== null && matched !== undefined) {
+          raw = typeof matched.getAttribute === 'function'
+            ? matched.getAttribute(attrName)
+            : matched[attrName]
+        }
+      } catch (err) {
+        if (err?.code?.startsWith('HTTP_AUTHED_BROWSER_SESSION_ADAPTER_')) throw err
+        adapterFailure('HTTP_AUTHED_BROWSER_SESSION_ADAPTER_SOURCE_UNAVAILABLE', 'the declared DOM meta source is unavailable')
+      }
     }
     if (typeof raw !== 'string') {
-      adapterFailure('HTTP_AUTHED_BROWSER_SESSION_ADAPTER_VALUE_INVALID', 'the declared web storage value is absent or non-string')
+      adapterFailure('HTTP_AUTHED_BROWSER_SESSION_ADAPTER_VALUE_INVALID', 'the declared session source value is absent or non-string')
     }
     let value = raw
     if (adapter.source.extraction.mode === 'JSON_POINTER') {
@@ -544,7 +696,15 @@ export async function executeHttpAuthedInjectedFetch(command, suppliedRuntime = 
       try {
         parsed = JSON.parse(raw)
       } catch {
-        adapterFailure('HTTP_AUTHED_BROWSER_SESSION_ADAPTER_VALUE_INVALID', 'the declared web storage value is not valid JSON')
+        if (adapter.source.type === 'COOKIE') {
+          try {
+            parsed = JSON.parse(decodeURIComponent(raw))
+          } catch {
+            adapterFailure('HTTP_AUTHED_BROWSER_SESSION_ADAPTER_VALUE_INVALID', 'the declared session source value is not valid JSON')
+          }
+        } else {
+          adapterFailure('HTTP_AUTHED_BROWSER_SESSION_ADAPTER_VALUE_INVALID', 'the declared web storage value is not valid JSON')
+        }
       }
       const segments = adapter.source.extraction.pointer.slice(1).split('/').map((segment) => (
         segment.replaceAll('~1', '/').replaceAll('~0', '~')
@@ -874,7 +1034,7 @@ export async function executeHttpAuthedInjectedFetch(command, suppliedRuntime = 
         headers,
         ...(bodyBytes === undefined ? {} : { body: bodyBytes }),
         credentials: 'same-origin',
-        redirect: 'error',
+        redirect: 'manual',
         cache: 'no-store',
         referrerPolicy: 'no-referrer',
         mode: 'same-origin',
@@ -962,13 +1122,26 @@ export async function executeHttpAuthedInjectedFetch(command, suppliedRuntime = 
     bodyOffset += chunk.byteLength
   }
   try {
-    const boundedHeaders = boundedResponseHeaders(response.headers)
+    const opaqueRedirect = response.type === 'opaqueredirect'
+      || (response.status === 0 && response.redirected === true)
+    const boundedHeaders = opaqueRedirect && response.headers == null
+      ? []
+      : boundedResponseHeaders(response.headers)
+    const rawContentEncodings = boundedHeaders
+      .filter(([name]) => name === 'content-encoding')
+      .map(([, value]) => value.trim().toLowerCase())
+      .filter(Boolean)
+    const bodyDecodedByBrowser = rawContentEncodings.some(
+      (value) => value !== 'identity' && isBrowserDecodedContentEncoding(value),
+    )
     const headerNames = safeHeaderNames(boundedHeaders)
     const responseHeaders = observeResponse ? transientHeaders(boundedHeaders) : []
     const bodyBase64 = observeResponse ? bytesToBase64(capturedBody) : null
-    const responseStatus = response.status
+    const responseStatus = opaqueRedirect && response.status === 0 ? 302 : response.status
     const status = Number.isInteger(responseStatus) ? responseStatus : null
-    const redirected = response.redirected === true
+    const redirected = opaqueRedirect
+      || response.redirected === true
+      || (status !== null && status >= 300 && status < 400)
     const finished = globalThis.performance?.now?.() ?? Date.now()
     if (!bodyReadIncomplete && !truncated) ensureDeadline()
     return {
@@ -980,6 +1153,7 @@ export async function executeHttpAuthedInjectedFetch(command, suppliedRuntime = 
       ...(sessionAdapter === null
         ? {}
         : { session_adapter_sha256: command.session_adapter_sha256 }),
+      ...(bodyDecodedByBrowser ? { body_decoded_by_browser: true } : {}),
       outcome: bodyReadIncomplete ? 'OBSERVATION_INCOMPLETE' : (truncated ? 'RESPONSE_BOUNDED' : 'OBSERVED'),
       status,
       bytes,

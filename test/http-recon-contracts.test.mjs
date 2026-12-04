@@ -100,10 +100,25 @@ test('operator attestation deterministically seals one exact proof-less action',
   assert.match(built.plan_sha256, /^[a-f0-9]{64}$/)
   assert.match(built.scope_sha256, /^[a-f0-9]{64}$/)
 
+  const getWithoutFlag = createOperatorAttestedHttpReconScope({
+    ...input,
+    method: 'GET',
+  })
+  assert.equal(getWithoutFlag.requests[0].method, 'GET')
+  assert.equal(getWithoutFlag.requests[0].safe_to_get, true)
   assert.throws(
     () => createOperatorAttestedHttpReconScope({
       ...input,
       method: 'GET',
+      safeToGet: false,
+    }),
+    /safe-to-get acknowledgment/,
+  )
+  assert.throws(
+    () => createOperatorAttestedHttpReconScope({
+      ...input,
+      method: 'HEAD',
+      safeToGet: true,
     }),
     /safe-to-get acknowledgment/,
   )
@@ -381,4 +396,58 @@ test('observation contract retains transport metadata but never response bytes',
   )
 
   assert.match(canonicalJson(observation), /CONTROLLER|http-recon-observation/)
+})
+
+test('unlocked 1.4.0 scope and plan support custom headers, private/insecure/query opt-ins, body retention, and up to 256 actions', () => {
+  const input = {
+    engagementId: 'operator-attested-unlocked-engagement',
+    authorizationId: 'operator-attested-unlocked-authorization',
+    targetUrls: [
+      'http://127.0.0.1:8080/api/items?page=1',
+      'http://127.0.0.1:8080/api/items?page=2',
+    ],
+    method: 'GET',
+    customHeaders: ['X-Recon-Trace: trace-1', 'Accept: application/json'],
+    allowPrivateTargets: true,
+    allowInsecureHttp: true,
+    allowQuery: true,
+    retainBody: true,
+    maxActions: 2,
+    operatorId: 'operator-001',
+    authorizedBy: 'A. Asset Owner',
+    authorizationReference: 'operator authorization reference 2026-08-04',
+    environment: 'non_production',
+    now: NOW,
+  }
+  const scope = createOperatorAttestedHttpReconScope(input)
+  assert.equal(scope.schema_version, '1.4.0')
+  assert.equal(scope.requests.length, 2)
+  assert.equal(scope.limits.max_probe_requests, 2)
+  assert.deepEqual(scope.target.tls, { mode: 'INSECURE_HTTP_OPT_IN' })
+  assert.equal(scope.recon_options.allow_private_targets, true)
+  assert.equal(scope.recon_options.allow_insecure_http, true)
+  assert.equal(scope.recon_options.allow_query, true)
+  assert.equal(scope.recon_options.retain_body, true)
+
+  const built = buildOperatorAttestedHttpReconPlan(scope)
+  assert.equal(built.plan.schema_version, '1.4.0')
+  assert.equal(built.actions.length, 2)
+  assert.equal(built.actions[0].method, 'GET')
+  assert.equal(built.actions[0].safe_to_get, true)
+  assert.equal(built.actions[1].sequence, 2)
+
+  assert.throws(
+    () => createOperatorAttestedHttpReconScope({
+      ...input,
+      customHeaders: ['Transfer-Encoding: chunked'],
+    }),
+    /hop-by-hop|smuggling|forbidden|header/i,
+  )
+  assert.throws(
+    () => createOperatorAttestedHttpReconScope({
+      ...input,
+      maxActions: 257,
+    }),
+    /256|maxActions|schema/i,
+  )
 })

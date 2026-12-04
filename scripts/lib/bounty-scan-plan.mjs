@@ -27,6 +27,13 @@ const MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 const MAX_AGGREGATE_OUTPUT_BYTES = 256 * 1024 * 1024
 const INPUT_HEADROOM_BYTES = 16 * 1024
 const SAFE_REQUEST_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+const MUTATION_ALLOWED_METHODS = new Set(['POST', 'PUT'])
+const SAFE_READ_ROUTE_SEGMENTS = new Set([
+  'callback', 'export', 'exports', 'verify', 'verification', 'webhook', 'webhooks',
+])
+const ALWAYS_BLOCKED_ROUTE_ACTIONS = new Set([
+  'ban', 'delete', 'destroy', 'drop', 'logout', 'purge', 'remove', 'signout', 'terminate', 'truncate',
+])
 const STATE_CHANGING_ROUTE_ACTIONS = new Set([
   'activate', 'approve', 'archive', 'ban', 'block', 'cancel', 'create', 'deactivate',
   'delete', 'deploy', 'destroy', 'disable', 'drop', 'enable', 'execute', 'invite',
@@ -213,23 +220,27 @@ function actionQueryName(value) {
   return parts.ambiguous ? null : parts.tokens.join('')
 }
 
-function carriesStateChangingAction(value, { allowReadSuffix = true } = {}) {
+function carriesStateChangingAction(value, { allowReadSuffix = true, allowMutation = false } = {}) {
   const { ambiguous, tokens } = actionParts(value)
   if (ambiguous) return true
+  if (tokens.length === 0) return false
+  const joined = tokens.join('')
+  if (SAFE_READ_ROUTE_SEGMENTS.has(joined)) return false
   if (allowReadSuffix && READ_SHAPED_ACTION_SUFFIXES.has(tokens.at(-1))) return false
-  return tokens.length > 0 && (
-    STATE_CHANGING_ROUTE_ACTIONS.has(tokens.join(''))
-    || tokens.some((token) => STATE_CHANGING_ROUTE_ACTIONS.has(token))
-  )
+  const blockedSet = allowMutation ? ALWAYS_BLOCKED_ROUTE_ACTIONS : STATE_CHANGING_ROUTE_ACTIONS
+  return blockedSet.has(joined) || tokens.some((token) => blockedSet.has(token))
 }
 
-export function bountyScanStateChangingReason(request) {
-  if (!SAFE_REQUEST_METHODS.has(request.method)) return `method ${request.method}`
+export function bountyScanStateChangingReason(request, { allowMutation = false } = {}) {
+  const method = String(request?.method ?? '').toUpperCase()
+  const methodAllowed = SAFE_REQUEST_METHODS.has(method)
+    || (allowMutation === true && MUTATION_ALLOWED_METHODS.has(method))
+  if (!methodAllowed) return `method ${request.method}`
   let parsed
   try { parsed = new URL(request.url) } catch { return 'unparseable route' }
   const pathSegments = parsed.pathname.split('/').filter(Boolean)
   for (const [index, segment] of pathSegments.entries()) {
-    if (!carriesStateChangingAction(segment)) continue
+    if (!carriesStateChangingAction(segment, { allowMutation })) continue
     // A root /archive commonly names a read-only collection. The same terminal
     // segment beneath a resource path is an action endpoint.
     if (index === 0 && pathSegments.length === 1 && actionParts(segment).tokens.join('') === 'archive') {
@@ -242,8 +253,8 @@ export function bountyScanStateChangingReason(request) {
     if (
       normalizedName === null
       || (ACTION_QUERY_NAMES.has(normalizedName)
-        && carriesStateChangingAction(value, { allowReadSuffix: false }))
-      || (carriesStateChangingAction(name) && /^(?:1|true|yes|on)$/iu.test(value))
+        && carriesStateChangingAction(value, { allowReadSuffix: false, allowMutation }))
+      || (carriesStateChangingAction(name, { allowMutation }) && /^(?:1|true|yes|on)$/iu.test(value))
     ) return `route ${parsed.pathname} query action`
   }
   return null
@@ -388,10 +399,11 @@ export function buildBountyScanPlan({
   ).items
   assertRequestsInScope(scope, normalizedRequests)
 
+  const allowMutation = scope?.authorization?.permissions?.mutation === true
   const unsafeRequest = normalizedRequests.find((request) =>
-    bountyScanStateChangingReason(request) !== null)
+    bountyScanStateChangingReason(request, { allowMutation }) !== null)
   if (unsafeRequest !== undefined) {
-    const reason = bountyScanStateChangingReason(unsafeRequest)
+    const reason = bountyScanStateChangingReason(unsafeRequest, { allowMutation })
     throw new Error(
       `crafted bounty scanning refuses state-changing ${reason}; use the mutation campaign`,
     )

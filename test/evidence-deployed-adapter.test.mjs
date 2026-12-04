@@ -197,11 +197,13 @@ test('run acquires the objects and the bundle verifies', async () => {
   assert.equal(written.profile.coverage_state, 'COVERED')
   assert.equal(Object.hasOwn(written.profile, 'artifact_kind'), false)
   const index = await readEvidenceIndex(written.directory)
-  assert.equal(index.locator_index_kind, 'unsupported')
-  assert.match(index.unsupported_reason, /provider evidence-byte delivery/i)
+  assert.equal(index.locator_index_kind, 'deployed-state-v1')
+  assert.equal(index.unreadable, false)
+  assert.equal(index.entries.length, 1)
+  assert.equal(index.entries[0].locator, 'v1/Secret/clinical/patient-db')
 })
 
-test('a real deployed bundle remains an explicit audit gap until bytes are delivered', async () => {
+test('a real deployed bundle delivers its deployed-state locator index in the job sidecar', async () => {
   const adapter = await adapterWithStub()
   const out = join(await mkdtemp(join(tmpdir(), 'rta-deployed-plan-')), 'ev')
   const written = await adapter.run(await adapter.plan(REQUEST), { out })
@@ -225,11 +227,12 @@ test('a real deployed bundle remains an explicit audit gap until bytes are deliv
       lens === 'cloud-and-iac' && evidenceClass === 'deployed-state',
   )
   assert.ok(cells.length > 0)
-  assert.ok(cells.every(({ state }) => state === 'NOT_ASSESSED'))
   const sidecarEvidence = plan.jobSidecars
     .flatMap(({ evidence = [] }) => evidence)
     .find(({ evidence_context: context }) => context.evidence_id === 'prod-cluster')
-  assert.equal(sidecarEvidence.locator_index_kind, 'unsupported')
+  assert.equal(sidecarEvidence.locator_index_kind, 'deployed-state-v1')
+  assert.equal(sidecarEvidence.entries.length, 1)
+  assert.equal(sidecarEvidence.entries[0].locator, 'v1/Secret/clinical/patient-db')
 })
 
 test('phi_scope possible captures key names and shapes but no values', async () => {

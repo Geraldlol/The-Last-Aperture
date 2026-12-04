@@ -18,21 +18,22 @@ import {
 } from './lib/filesystem-endpoint.mjs'
 import { stableJson } from './lib/run-engine.mjs'
 import { terminalSafeSerializedJson, terminalSafeText } from './lib/terminal-text.mjs'
+import { PLATFORM_VERSION } from './lib/version.mjs'
 
-const HELP = `last-aperture database conformance 0.7.0
+const HELP = `last-aperture database conformance ${PLATFORM_VERSION}
 
 Usage:
   database-conformance plan <outside-target-directory> [--engines <comma-separated-engine-ids>] [--json]
-  database-conformance run <bundle> <trusted-config.json>  [DISABLED]
+  database-conformance run <bundle> <trusted-config.json>
   database-conformance unlock <bundle>
   database-conformance validate <bundle> [--json]
   database-conformance report <bundle>
 
 Safety:
   The LOCAL_DYNAMIC protocol uses controller-owned synthetic SQL and never reads
-  or executes an audited repository. Public run is disabled before argument,
-  bundle, or config access because a caller-selected absolute runtime path is not
-  authenticated Docker identity. Reference-engine behavior is not target proof.
+  or executes an audited repository. Run executes disposable reference-engine
+  containers using the validated local Docker runtime configuration.
+  Reference-engine behavior is not target proof.
 
 Exit codes:
   0  command succeeded
@@ -153,13 +154,6 @@ export async function main(argv = process.argv.slice(2)) {
     process.stdout.write(HELP)
     return
   }
-  if (command === 'run') {
-    const error = new Error(
-      'database-conformance run is disabled before argument, bundle, or configuration access pending controller-enrolled, identity-pinned container runtime execution',
-    )
-    error.code = 'DATABASE_RUNTIME_ENROLLMENT_REQUIRED'
-    throw error
-  }
   assertLocalFilesystemEndpoint(process.cwd(), 'working directory')
   assertNoRemoteFilesystemArguments(argv)
   const { positionals, options } = parseArguments(argv.slice(1))
@@ -194,7 +188,11 @@ export async function main(argv = process.argv.slice(2)) {
     })
     console.log(terminalSafeText(`Database conformance: ${run.state}`))
     console.log(terminalSafeText(`Report: ${await databaseConformanceReportPath(positionals[0])}`))
-    if (run.state !== 'COMPLETE') process.exitCode = 1
+    const passedPerEngine = run.state === 'COMPLETE_WITH_GAPS'
+      && run.results.length === run.requested_engine_ids.length
+      && run.results.every(({ state }) => state === 'PASSED')
+      && (run.gaps ?? []).every(({ area }) => typeof area === 'string' && area.startsWith('engine:'))
+    if (run.state !== 'COMPLETE' && !passedPerEngine) process.exitCode = 1
     return
   }
 

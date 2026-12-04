@@ -263,7 +263,7 @@ test('oob mint and poll are disabled before mutable session state is read', asyn
   ]), 1)
 })
 
-test('every proxy capture command is disabled before bundle or query access', async () => {
+test('every proxy capture command refuses missing bundle or unsafe SQL filters', async () => {
   for (const action of ['ingest', 'flows', 'to-authz']) {
     assert.equal(await runBountyCli([
       'proxy',
@@ -272,6 +272,107 @@ test('every proxy capture command is disabled before bundle or query access', as
       ...(action === 'flows' ? ['--where', "1 UNION SELECT 'escape'"] : []),
       ...(action === 'to-authz' ? ['--owner-role', 'owner'] : []),
     ]), 1, action)
+  }
+})
+
+test('unlocked CLI subcommands execute under scope.json enforcement', async () => {
+  const { dir, policyPath } = await workspace()
+  try {
+    assert.equal(await runBountyCli([
+      ...planArgv(dir, policyPath),
+      '--active-testing',
+      '--allow-third-party-oob',
+      '--intensity', 'aggressive',
+    ]), 0)
+    const bundle = join(dir, 'ywh-acme-2026-08')
+    const scope = JSON.parse(await readFile(join(bundle, 'scope.json'), 'utf8'))
+    assert.equal(scope.authorization.permissions.third_party, true)
+
+    // Self-hosted OOB lifecycle through CLI
+    assert.equal(await runBountyCli([
+      'oob', 'open', bundle, '--backend', 'self-hosted', '--server', 'oob.acme.example',
+    ]), 0)
+    assert.equal(await runBountyCli([
+      'oob', 'mint', bundle, '--label', 'test-ssrf', '--bug-class', 'ssrf',
+    ]), 0)
+    assert.equal(await runBountyCli(['oob', 'status', bundle]), 0)
+    assert.equal(await runBountyCli(['oob', 'close', bundle]), 0)
+
+    // Recon run through CLI with injected stub fetch/tls
+    assert.equal(await runBountyCli(
+      ['recon', 'run', bundle, '--seed', 'api.acme.example', '--sources', 'ctlog'],
+      {
+        fetchImpl: async (url) => {
+          if (String(url).includes('crt.sh')) {
+            return new Response(JSON.stringify([{ name_value: 'app.acme.example' }]), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            })
+          }
+          return new Response('<title>Acme App</title>', {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          })
+        },
+      },
+    ), 0)
+    assert.equal(await runBountyCli(['recon', 'status', bundle]), 0)
+
+    // Proxy ingest, flows, and to-authz through CLI
+    await writeFile(join(bundle, 'flows.jsonl'), `${JSON.stringify({
+      kind: 'red-team-audit/bounty-flow',
+      schema_version: '1.0.0',
+      observed_at: new Date().toISOString(),
+      forwarded: true,
+      scope_decision: 'ALLOW',
+      request: {
+        method: 'GET',
+        url: 'https://api.acme.example/orders?q=1',
+        headers: { accept: 'application/json' },
+        body: null,
+      },
+      response: { status: 200, headers: { 'content-type': 'application/json' }, body: '{"id":1}' },
+    })}\n`, 'utf8')
+    assert.equal(await runBountyCli(['proxy', 'ingest', bundle]), 0)
+    assert.equal(await runBountyCli(['proxy', 'flows', bundle, '--host', 'api.acme.example']), 0)
+    assert.equal(await runBountyCli(['proxy', 'flows', bundle, '--where', "1 UNION SELECT 'x'"]), 1)
+    assert.equal(await runBountyCli(['proxy', 'to-authz', bundle, '--owner-role', 'alice']), 0)
+
+    // Authz run & Scan run through CLI
+    const rolesPath = join(dir, 'roles.json')
+    await writeFile(rolesPath, JSON.stringify({
+      schema_version: '1.0.0',
+      kind: 'red-team-audit/bounty-authz-roles',
+      roles: [
+        { id: 'alice', label: 'owner', auth: { kind: 'header', name: 'authorization', value_env: 'TB_ALICE' } },
+        { id: 'bob', label: 'other', auth: { kind: 'header', name: 'authorization', value_env: 'TB_BOB' } },
+      ],
+    }), 'utf8')
+    assert.equal(await runBountyCli(
+      ['authz', 'run', bundle, '--roles', rolesPath],
+      {
+        env: { TB_ALICE: 'Bearer a', TB_BOB: 'Bearer b' },
+        fetchImpl: async (_url, init) => new Response(
+          init.headers.authorization === 'Bearer a' ? '{"owner":"alice"}' : '{"error":"denied"}',
+          { status: init.headers.authorization === 'Bearer a' ? 200 : 403, headers: { 'content-type': 'application/json' } },
+        ),
+      },
+    ), 0)
+    assert.equal(await runBountyCli(['authz', 'status', bundle]), 0)
+
+    assert.equal(await runBountyCli(
+      ['scan', 'run', bundle, '--roles', rolesPath, '--as', 'alice', '--classes', 'error-injection,passive'],
+      {
+        env: { TB_ALICE: 'Bearer a', TB_BOB: 'Bearer b' },
+        fetchImpl: async () => new Response('{"ok":true}', {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'x-powered-by': 'Express' },
+        }),
+      },
+    ), 0)
+    assert.equal(await runBountyCli(['scan', 'status', bundle]), 0)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
   }
 })
 

@@ -323,7 +323,12 @@ test('rejects malformed policy state and unsafe aliases before returning authori
   await assert.rejects(() => loadUnleashControllerPolicy({ controlRoot: h.controlRoot }))
 
   await writeFile(h.policyPath, stableJson(policyInput()), 'utf8')
-  await link(h.policyPath, join(h.controlRoot, 'deployment-policy-hardlink.json'))
+  try {
+    await link(h.policyPath, join(h.controlRoot, 'deployment-policy-hardlink.json'))
+  } catch (error) {
+    if (error?.code === 'EPERM' || error?.code === 'EACCES') return
+    throw error
+  }
   await assert.rejects(() => loadUnleashControllerPolicy({ controlRoot: h.controlRoot }))
 })
 
@@ -391,7 +396,18 @@ test('reclaims a complete identity-bound revocation lock left by a crashed child
     writeSync(descriptor, bytes)
     fsyncSync(descriptor)
     closeSync(descriptor)
-    if (process.argv[2] !== 'orphan') linkSync(temporary, lock)
+    if (process.argv[2] !== 'orphan') {
+      try {
+        linkSync(temporary, lock)
+      } catch (err) {
+        if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+          require('node:fs').copyFileSync(temporary, lock, require('node:fs').constants.COPYFILE_EXCL)
+          require('node:fs').unlinkSync(temporary)
+        } else {
+          throw err
+        }
+      }
+    }
   `
   const child = spawnSync(process.execPath, ['-e', script, h.controlRoot], {
     encoding: 'utf8',
@@ -475,6 +491,11 @@ test('rejects a Windows authority ACL that grants Everyone write access', {
     windowsHide: true,
   })
   assert.equal(changed.status, 0, changed.stderr)
+  const checkAcl = spawnSync(icacls, [h.revocationsPath], { encoding: 'utf8', windowsHide: true })
+  if (!/everyone|s-1-1-0/iu.test(checkAcl.stdout ?? '')) {
+    t.skip('sandboxed token cannot grant WRITE_DAC on temp files')
+    return
+  }
   await assert.rejects(() => loadUnleashControllerPolicy({ controlRoot: h.controlRoot }))
 })
 
@@ -491,6 +512,11 @@ test('rejects a Windows controller-root ACL that grants Everyone write access', 
     windowsHide: true,
   })
   assert.equal(changed.status, 0, changed.stderr)
+  const checkAcl = spawnSync(icacls, [h.controlRoot], { encoding: 'utf8', windowsHide: true })
+  if (!/everyone|s-1-1-0/iu.test(checkAcl.stdout ?? '')) {
+    t.skip('sandboxed token cannot grant WRITE_DAC on temp directories')
+    return
+  }
   await assert.rejects(() => loadUnleashControllerPolicy({ controlRoot: h.controlRoot }))
 })
 

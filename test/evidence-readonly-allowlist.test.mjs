@@ -7,11 +7,14 @@ import {
   buildReadOnlyCommand,
 } from '../scripts/lib/evidence-readonly-allowlist.mjs'
 
-test('an allowlisted operation builds an exact argument vector', () => {
+test('an allowlisted operation builds an exact argument vector, including cluster-scoped k8s.resources', () => {
   const built = buildReadOnlyCommand('k8s.resources', { kind: 'pods', namespace: 'sidecars' })
   assert.equal(built.cli, 'kubectl')
   assert.deepEqual(built.args, ['get', 'pods', '-n', 'sidecars', '-o', 'json'])
   assert.equal(built.operation_id, 'k8s.resources')
+
+  const clusterScoped = buildReadOnlyCommand('k8s.resources', { kind: 'clusterroles' })
+  assert.deepEqual(clusterScoped.args, ['get', 'clusterroles', '-o', 'json'])
 })
 
 test('an operation outside the table cannot be built', () => {
@@ -52,12 +55,19 @@ test('sf.query accepts a SELECT and nothing else', () => {
     soql: 'SELECT Id, Name FROM PermissionSet LIMIT 50',
   })
   assert.deepEqual(built.args.slice(0, 4), ['data', 'query', '--json', '-o'])
+  const withTimestamp = buildReadOnlyCommand('sf.query', {
+    alias: 'reference-production',
+    soql: "SELECT Id, Action, CreatedDate FROM SetupAuditTrail WHERE CreatedDate >= 2026-01-01T00:00:00Z AND Action = 'DELETE' LIMIT 25",
+  })
+  assert.match(withTimestamp.args.at(-1), /2026-01-01T00:00:00Z/)
   for (const soql of [
     'DELETE FROM Account',
     'UPDATE Account SET Name = 1',
     'SELECT Id FROM Account; DELETE FROM Account',
+    'SELECT Id FROM Account -- trailing comment',
+    'SELECT Id FROM Account /* inline comment */',
   ]) {
-    assert.throws(() => buildReadOnlyCommand('sf.query', { alias: 'a', soql }), /SELECT|invalid/i)
+    assert.throws(() => buildReadOnlyCommand('sf.query', { alias: 'a', soql }), /SELECT|invalid|comment/i)
   }
 })
 

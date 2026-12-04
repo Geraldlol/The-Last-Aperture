@@ -5,7 +5,7 @@
   "routing_policy": {
     "minimum_confidence": "high",
     "unknown_value": "unknown",
-    "require_engine_version": true,
+    "require_engine_version": false,
     "require_deployment_variant": true,
     "require_detection_evidence": true
   },
@@ -42,8 +42,8 @@
       "adapter_file": "postgresql-and-supabase.md",
       "semantic_source_hosts": ["www.postgresql.org", "supabase.com"],
       "deployment_variants": [
-        {"id": "postgresql-self-managed", "aliases": ["self-managed"]},
-        {"id": "postgresql-managed", "aliases": []},
+        {"id": "postgresql-self-managed", "aliases": ["self-managed", "container", "cloudnative-pg"]},
+        {"id": "postgresql-managed", "aliases": ["aws-rds", "aws-rds-cluster", "azure-postgresql-flexible-server", "google-cloud-sql", "neon", "vercel-postgres"]},
         {"id": "supabase", "aliases": []}
       ]
     },
@@ -54,8 +54,8 @@
       "adapter_file": "sqlserver-and-azure-sql.md",
       "semantic_source_hosts": ["learn.microsoft.com"],
       "deployment_variants": [
-        {"id": "sqlserver-self-managed", "aliases": ["self-managed"]},
-        {"id": "azure-sql-database", "aliases": []},
+        {"id": "sqlserver-self-managed", "aliases": ["self-managed", "container", "aws-rds", "google-cloud-sql"]},
+        {"id": "azure-sql-database", "aliases": ["azure"]},
         {"id": "azure-sql-managed-instance", "aliases": []}
       ]
     },
@@ -66,8 +66,8 @@
       "adapter_file": "mysql.md",
       "semantic_source_hosts": ["dev.mysql.com"],
       "deployment_variants": [
-        {"id": "mysql-self-managed", "aliases": ["self-managed"]},
-        {"id": "mysql-managed", "aliases": []}
+        {"id": "mysql-self-managed", "aliases": ["self-managed", "container"]},
+        {"id": "mysql-managed", "aliases": ["aws-rds", "aws-rds-cluster", "azure-mysql-flexible-server", "google-cloud-sql", "planetscale"]}
       ]
     },
     {
@@ -77,8 +77,8 @@
       "adapter_file": "mariadb.md",
       "semantic_source_hosts": ["mariadb.com"],
       "deployment_variants": [
-        {"id": "mariadb-self-managed", "aliases": ["self-managed"]},
-        {"id": "mariadb-managed", "aliases": []},
+        {"id": "mariadb-self-managed", "aliases": ["self-managed", "container"]},
+        {"id": "mariadb-managed", "aliases": ["aws-rds", "aws-rds-cluster", "azure-mysql-flexible-server", "google-cloud-sql"]},
         {"id": "mariadb-galera", "aliases": ["galera"]}
       ]
     },
@@ -89,10 +89,10 @@
       "adapter_file": "oracle.md",
       "semantic_source_hosts": ["docs.oracle.com"],
       "deployment_variants": [
-        {"id": "oracle-self-managed", "aliases": ["self-managed"]},
+        {"id": "oracle-self-managed", "aliases": ["self-managed", "container"]},
         {"id": "oracle-rac", "aliases": ["rac"]},
         {"id": "oracle-autonomous-database", "aliases": ["autonomous-database"]},
-        {"id": "oracle-managed", "aliases": []}
+        {"id": "oracle-managed", "aliases": ["aws-rds"]}
       ]
     },
     {
@@ -102,8 +102,8 @@
       "adapter_file": "sqlite.md",
       "semantic_source_hosts": ["sqlite.org"],
       "deployment_variants": [
-        {"id": "sqlite-embedded", "aliases": ["embedded"]},
-        {"id": "sqlite-file", "aliases": ["file"]},
+        {"id": "sqlite-embedded", "aliases": ["embedded", "libsql", "cloudflare-d1"]},
+        {"id": "sqlite-file", "aliases": ["file", "container"]},
         {"id": "sqlite-in-memory", "aliases": ["in-memory"]}
       ]
     },
@@ -114,9 +114,9 @@
       "adapter_file": "mongodb.md",
       "semantic_source_hosts": ["www.mongodb.com"],
       "deployment_variants": [
-        {"id": "mongodb-self-managed", "aliases": ["self-managed"]},
+        {"id": "mongodb-self-managed", "aliases": ["self-managed", "container", "percona-mongodb-operator"]},
         {"id": "mongodb-atlas", "aliases": ["atlas"]},
-        {"id": "mongodb-managed", "aliases": []}
+        {"id": "mongodb-managed", "aliases": ["azure-cosmos-db", "aws-documentdb"]}
       ]
     },
     {
@@ -126,8 +126,8 @@
       "adapter_file": "redis-and-valkey.md",
       "semantic_source_hosts": ["redis.io"],
       "deployment_variants": [
-        {"id": "redis-self-managed", "aliases": ["self-managed"]},
-        {"id": "redis-managed", "aliases": []},
+        {"id": "redis-self-managed", "aliases": ["self-managed", "container", "redis-operator"]},
+        {"id": "redis-managed", "aliases": ["aws-elasticache", "azure-cache-for-redis", "azure-managed-redis", "google-cloud-memorystore", "upstash"]},
         {"id": "redis-enterprise", "aliases": ["enterprise"]}
       ]
     },
@@ -138,8 +138,8 @@
       "adapter_file": "redis-and-valkey.md",
       "semantic_source_hosts": ["valkey.io"],
       "deployment_variants": [
-        {"id": "valkey-self-managed", "aliases": ["self-managed"]},
-        {"id": "valkey-managed", "aliases": []}
+        {"id": "valkey-self-managed", "aliases": ["self-managed", "container", "redis-operator"]},
+        {"id": "valkey-managed", "aliases": ["aws-elasticache", "azure-cache-for-redis", "azure-managed-redis", "google-cloud-memorystore", "upstash"]}
       ]
     },
     {
@@ -149,9 +149,9 @@
       "adapter_file": "firestore.md",
       "semantic_source_hosts": ["firebase.google.com", "cloud.google.com"],
       "deployment_variants": [
-        {"id": "firestore-native", "aliases": ["native"]},
+        {"id": "firestore-native", "aliases": ["native", "firebase", "google-cloud"]},
         {"id": "firestore-enterprise", "aliases": ["enterprise"]},
-        {"id": "firestore-emulator", "aliases": ["emulator"]}
+        {"id": "firestore-emulator", "aliases": ["emulator", "container"]}
       ]
     },
     {
@@ -162,8 +162,8 @@
       "semantic_source_hosts": ["docs.aws.amazon.com"],
       "deployment_variants": [
         {"id": "dynamodb-aws", "aliases": ["aws"]},
-        {"id": "dynamodb-local", "aliases": ["local"]},
-        {"id": "dynamodb-compatible-managed", "aliases": ["compatible-managed"]}
+        {"id": "dynamodb-local", "aliases": ["local", "container"]},
+        {"id": "dynamodb-compatible-managed", "aliases": ["compatible-managed", "google-cloud"]}
       ]
     },
     {
@@ -173,8 +173,8 @@
       "adapter_file": "elasticsearch-and-opensearch.md",
       "semantic_source_hosts": ["www.elastic.co"],
       "deployment_variants": [
-        {"id": "elasticsearch-self-managed", "aliases": ["self-managed"]},
-        {"id": "elastic-cloud", "aliases": ["cloud"]},
+        {"id": "elasticsearch-self-managed", "aliases": ["self-managed", "container"]},
+        {"id": "elastic-cloud", "aliases": ["cloud", "aws", "google-cloud", "azure"]},
         {"id": "elastic-serverless", "aliases": ["serverless"]}
       ]
     },
@@ -185,8 +185,8 @@
       "adapter_file": "elasticsearch-and-opensearch.md",
       "semantic_source_hosts": ["docs.opensearch.org"],
       "deployment_variants": [
-        {"id": "opensearch-self-managed", "aliases": ["self-managed"]},
-        {"id": "amazon-opensearch-service", "aliases": ["amazon-managed"]},
+        {"id": "opensearch-self-managed", "aliases": ["self-managed", "container"]},
+        {"id": "amazon-opensearch-service", "aliases": ["amazon-managed", "aws"]},
         {"id": "opensearch-serverless", "aliases": ["serverless"]}
       ]
     },
@@ -197,8 +197,8 @@
       "adapter_file": "cassandra-and-scylla.md",
       "semantic_source_hosts": ["cassandra.apache.org"],
       "deployment_variants": [
-        {"id": "cassandra-self-managed", "aliases": ["self-managed"]},
-        {"id": "cassandra-managed", "aliases": []}
+        {"id": "cassandra-self-managed", "aliases": ["self-managed", "container"]},
+        {"id": "cassandra-managed", "aliases": ["aws", "aws-keyspaces", "azure-cosmos-db"]}
       ]
     },
     {
@@ -208,9 +208,9 @@
       "adapter_file": "cassandra-and-scylla.md",
       "semantic_source_hosts": ["docs.scylladb.com"],
       "deployment_variants": [
-        {"id": "scylla-self-managed", "aliases": ["self-managed"]},
+        {"id": "scylla-self-managed", "aliases": ["self-managed", "container"]},
         {"id": "scylla-enterprise", "aliases": ["enterprise"]},
-        {"id": "scylla-cloud", "aliases": ["cloud"]}
+        {"id": "scylla-cloud", "aliases": ["cloud", "aws", "google-cloud"]}
       ]
     },
     {
@@ -220,9 +220,9 @@
       "adapter_file": "neo4j.md",
       "semantic_source_hosts": ["neo4j.com"],
       "deployment_variants": [
-        {"id": "neo4j-community", "aliases": ["community"]},
+        {"id": "neo4j-community", "aliases": ["community", "container"]},
         {"id": "neo4j-enterprise", "aliases": ["enterprise"]},
-        {"id": "neo4j-aura", "aliases": ["aura"]}
+        {"id": "neo4j-aura", "aliases": ["aura", "aws", "google-cloud", "azure"]}
       ]
     },
     {
@@ -232,7 +232,7 @@
       "adapter_file": "vector-stores.md",
       "semantic_source_hosts": ["docs.pinecone.io"],
       "deployment_variants": [
-        {"id": "pinecone-serverless", "aliases": ["serverless"]}
+        {"id": "pinecone-serverless", "aliases": ["serverless", "aws", "google-cloud", "azure"]}
       ]
     },
     {
@@ -242,8 +242,8 @@
       "adapter_file": "vector-stores.md",
       "semantic_source_hosts": ["qdrant.tech"],
       "deployment_variants": [
-        {"id": "qdrant-self-managed", "aliases": ["self-managed"]},
-        {"id": "qdrant-cloud", "aliases": ["cloud"]}
+        {"id": "qdrant-self-managed", "aliases": ["self-managed", "container"]},
+        {"id": "qdrant-cloud", "aliases": ["cloud", "aws", "google-cloud", "azure"]}
       ]
     },
     {
@@ -253,8 +253,8 @@
       "adapter_file": "vector-stores.md",
       "semantic_source_hosts": ["docs.weaviate.io"],
       "deployment_variants": [
-        {"id": "weaviate-self-managed", "aliases": ["self-managed"]},
-        {"id": "weaviate-cloud", "aliases": ["cloud"]}
+        {"id": "weaviate-self-managed", "aliases": ["self-managed", "container"]},
+        {"id": "weaviate-cloud", "aliases": ["cloud", "aws", "google-cloud", "azure"]}
       ]
     },
     {
@@ -264,8 +264,8 @@
       "adapter_file": "vector-stores.md",
       "semantic_source_hosts": ["milvus.io"],
       "deployment_variants": [
-        {"id": "milvus-self-managed", "aliases": ["self-managed"]},
-        {"id": "zilliz-cloud", "aliases": ["cloud"]}
+        {"id": "milvus-self-managed", "aliases": ["self-managed", "container"]},
+        {"id": "zilliz-cloud", "aliases": ["cloud", "aws", "google-cloud", "azure"]}
       ]
     },
     {
@@ -275,7 +275,7 @@
       "adapter_file": "warehouses.md",
       "semantic_source_hosts": ["docs.snowflake.com"],
       "deployment_variants": [
-        {"id": "snowflake-managed", "aliases": []}
+        {"id": "snowflake-managed", "aliases": ["aws", "google-cloud", "azure"]}
       ]
     },
     {
@@ -285,7 +285,7 @@
       "adapter_file": "warehouses.md",
       "semantic_source_hosts": ["cloud.google.com"],
       "deployment_variants": [
-        {"id": "bigquery-managed", "aliases": []}
+        {"id": "bigquery-managed", "aliases": ["google-cloud"]}
       ]
     },
     {
@@ -295,7 +295,7 @@
       "adapter_file": "warehouses.md",
       "semantic_source_hosts": ["docs.aws.amazon.com"],
       "deployment_variants": [
-        {"id": "redshift-provisioned", "aliases": ["provisioned"]},
+        {"id": "redshift-provisioned", "aliases": ["provisioned", "aws"]},
         {"id": "redshift-serverless", "aliases": ["serverless"]}
       ]
     },
@@ -306,7 +306,7 @@
       "adapter_file": "warehouses.md",
       "semantic_source_hosts": ["docs.databricks.com"],
       "deployment_variants": [
-        {"id": "databricks-unity-catalog", "aliases": ["unity-catalog"]}
+        {"id": "databricks-unity-catalog", "aliases": ["unity-catalog", "aws", "google-cloud", "azure"]}
       ]
     }
   ]

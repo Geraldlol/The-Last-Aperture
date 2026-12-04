@@ -379,3 +379,44 @@ test('evidence alone activates a lens whose repository globs matched nothing', a
   // exists to remove.
   assert.ok(cloudJobs.some((job) => job.state === 'PENDING'))
 })
+
+test('readEvidenceIndex indexes non-OCI built-artifact kinds alongside oci-image', async () => {
+  const directory = join(await mkdtemp(join(tmpdir(), 'rta-packet-apk-')), 'ev')
+  const written = await writeEvidenceBundle({
+    directory,
+    profile: {
+      schema: 'evidence-bundle-v1',
+      evidence_context: {
+        evidence_id: 'mobile-release-apk',
+        evidence_class: 'built-artifact',
+        adapter_id: 'artifact',
+        target_identity: `sha256:${'e'.repeat(64)}`,
+        acquisition_mode: 'offline-export',
+        acquired_on: '2026-08-08T14:22:10Z',
+        detection_evidence: ['app-release.apk sha256:eeeeeeee'],
+        confidence: 'high',
+      },
+      target_class: 'LAB',
+      phi_scope: 'none',
+      phi_bearing: false,
+      adapter_version: '1.0.0',
+      contract_version: 1,
+      coverage_state: 'COVERED',
+      artifact_kind: 'apk',
+      attestation: null,
+      coverage_gaps: [],
+    },
+    payload: [
+      { path: 'AndroidManifest.xml', bytes: Buffer.from('<manifest package="com.example.app"/>', 'utf8') },
+      { path: 'res/values/strings.xml', bytes: Buffer.from('<resources/>', 'utf8') },
+    ],
+  })
+  const index = await readEvidenceIndex(written.directory)
+  assert.equal(index.locator_index_kind, 'built-artifact-v1')
+  assert.equal(index.unreadable, false)
+  assert.equal(index.entries.length, 2)
+  assert.deepEqual(
+    index.entries.map(({ locator }) => locator),
+    ['artifact/AndroidManifest.xml', 'artifact/res/values/strings.xml'],
+  )
+})

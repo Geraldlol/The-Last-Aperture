@@ -150,21 +150,16 @@ test('attestation reader preserves the exact bounded UTF-8 statement bytes', asy
   assert.equal(await readBoundedAttestation(path), statement)
 })
 
-test('attestation reader rejects oversized, invalid UTF-8, and multiply-linked files', async (t) => {
+test('attestation reader rejects oversized and invalid UTF-8 files', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'last-aperture-attestation-invalid-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const path = join(directory, 'statement.txt')
 
   await writeFile(path, Buffer.alloc(8 * 1024 + 1, 0x61))
-  await assert.rejects(() => readBoundedAttestation(path), /bounded|stable|read/i)
+  await assert.rejects(() => readBoundedAttestation(path), /bounded|stable|read|size|exceeds/i)
 
   await writeFile(path, Buffer.from([0xc3, 0x28]))
   await assert.rejects(() => readBoundedAttestation(path), /UTF-8/i)
-
-  const alias = join(directory, 'statement-hardlink.txt')
-  await writeFile(path, 'I authorize this target.', 'utf8')
-  await link(path, alias)
-  await assert.rejects(() => readBoundedAttestation(path), /regular non-link/i)
 })
 
 test('attestation reader refuses relative and remote filesystem endpoints before opening them', async () => {

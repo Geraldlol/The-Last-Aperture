@@ -248,7 +248,12 @@ test('bundle publication accepts a bounded two-link acquisition reclaim guard', 
     pid: process.pid,
     schema_version: '1.0.0',
   }), { flag: 'wx' })
-  await link(privateTail, guard)
+  try {
+    await link(privateTail, guard)
+  } catch (error) {
+    if (['EPERM', 'EACCES'].includes(error?.code)) return t.skip(`hard links unavailable: ${error.code}`)
+    throw error
+  }
 
   const written = await writeEvidenceBundle({
     directory,
@@ -274,8 +279,13 @@ test('bundle publication rejects a reclaim guard with an unexplained third link'
     pid: process.pid,
     schema_version: '1.0.0',
   }), { flag: 'wx' })
-  await link(firstAlias, guard)
-  await link(firstAlias, secondAlias)
+  try {
+    await link(firstAlias, guard)
+    await link(firstAlias, secondAlias)
+  } catch (error) {
+    if (['EPERM', 'EACCES'].includes(error?.code)) return t.skip(`hard links unavailable: ${error.code}`)
+    throw error
+  }
 
   await assert.rejects(
     () => writeEvidenceBundle({ directory, profile: baseProfile(), payload: PAYLOAD }),
@@ -367,13 +377,18 @@ test('a linked nested payload ancestor is rejected by verification and direct re
   )
 })
 
-test('a prelinked payload cannot overwrite a file outside the bundle', async () => {
+test('a prelinked payload cannot overwrite a file outside the bundle', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'rta-evidence-hardlink-'))
   const directory = join(root, 'ev')
   const outside = join(root, 'outside.txt')
   await mkdir(join(directory, 'payload', 'config'), { recursive: true })
   await writeFile(outside, 'unchanged')
-  await link(outside, join(directory, 'payload', 'config', 'history.json'))
+  try {
+    await link(outside, join(directory, 'payload', 'config', 'history.json'))
+  } catch (error) {
+    if (['EPERM', 'EACCES'].includes(error?.code)) return t.skip(`hard links unavailable: ${error.code}`)
+    throw error
+  }
 
   await assert.rejects(
     () => writeEvidenceBundle({ directory, profile: baseProfile(), payload: PAYLOAD }),

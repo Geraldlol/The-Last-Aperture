@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib'
 
 import Ajv2020 from 'ajv/dist/2020.js'
 
@@ -235,4 +236,75 @@ test('web evidence schema admits only HAR and Burp XML source kinds', () => {
   assert.deepEqual(WEB_SESSION_SCHEMA.$defs.source.properties.kind.enum, [
     'BURP_XML', 'HAR', 'HTTP_AUTHED_CAMPAIGN', 'HTTP_RECON',
   ])
+})
+
+test('Burp XML decodes Transfer-Encoding chunked and compressed gzip/deflate/br JSON bodies', () => {
+  const jsonPayload = Buffer.from('{"orders":[{"orderId":101,"tenant":"private-tenant"}],"nextUrl":"/home"}', 'utf8')
+  const makeChunked = (buf) => {
+    const mid = Math.max(1, Math.floor(buf.length / 2))
+    const first = buf.subarray(0, mid)
+    const second = buf.subarray(mid)
+    return Buffer.concat([
+      Buffer.from(`${first.length.toString(16)};ext=1\r\n`, 'latin1'),
+      first,
+      Buffer.from('\r\n', 'latin1'),
+      Buffer.from(`${second.length.toString(16)}\r\n`, 'latin1'),
+      second,
+      Buffer.from('\r\n0\r\nX-Trailer: ignored\r\n\r\n', 'latin1'),
+    ])
+  }
+
+  for (const [encoding, compressed] of [
+    ['gzip', gzipSync(jsonPayload)],
+    ['deflate', deflateSync(jsonPayload)],
+    ['br', brotliCompressSync(jsonPayload)],
+  ]) {
+    const chunkedCompressed = makeChunked(compressed)
+    const rawResponse = Buffer.concat([
+      Buffer.from([
+        'HTTP/1.1 200 OK',
+        'Content-Type: application/json; charset=utf-8',
+        'Transfer-Encoding: chunked',
+        `Content-Encoding: ${encoding}`,
+        '',
+        '',
+      ].join('\r\n'), 'latin1'),
+      chunkedCompressed,
+    ])
+    const rawRequest = [
+      'GET /api/orders HTTP/1.1',
+      'Host: service.example',
+      '',
+      '',
+    ].join('\r\n')
+    const xml = document(`<item>
+      <time>Thu Sep 11 12:00:00 EEST 2026</time>
+      <url>https://service.example/api/orders</url>
+      <host>service.example</host>
+      <port>443</port>
+      <protocol>https</protocol>
+      <method>GET</method>
+      <path>/api/orders</path>
+      <request base64="true">${Buffer.from(rawRequest, 'utf8').toString('base64')}</request>
+      <status>200</status>
+      <responselength>${rawResponse.length}</responselength>
+      <mimetype>JSON</mimetype>
+      <response base64="true">${rawResponse.toString('base64')}</response>
+    </item>`)
+
+    const evidence = importBurpHttpItemsEvidence(xml, {
+      sourceSha256: SOURCE_HASH,
+      targetOrigins: ['https://service.example'],
+      pathLiterals: ['home', 'orders'],
+    })
+    assert.equal(evidence.entries.length, 1, encoding)
+    assert.equal(evidence.entries[0].response.body.format, 'JSON', encoding)
+    assert.equal(evidence.entries[0].response.body.shape_status, 'OBSERVED', encoding)
+    assert.deepEqual(
+      evidence.entries[0].response.body.fields.map(({ path }) => path),
+      ['nextUrl', 'orders', 'orders[].orderId', 'orders[].tenant'],
+      encoding,
+    )
+    assert.equal(canonicalWebSessionEvidence(evidence).includes('private-tenant'), false, encoding)
+  }
 })

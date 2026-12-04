@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { gzipSync } from 'node:zlib'
+import { gzipSync, zstdCompressSync } from 'node:zlib'
 import { createHash, randomBytes } from 'node:crypto'
 import { access, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -240,11 +240,73 @@ test('tar paths with a conventional leading dot segment normalize to one canonic
   )
 })
 
-test('unsupported PAX and GNU metadata extensions are rejected explicitly', () => {
-  for (const type of ['x', 'g', 'L', 'K']) {
+function paxRecord(key, value) {
+  const suffix = ` ${key}=${value}\n`
+  let length = Buffer.byteLength(suffix, 'utf8') + String(Buffer.byteLength(suffix, 'utf8')).length
+  while (true) {
+    const candidate = `${length}${suffix}`
+    const actual = Buffer.byteLength(candidate, 'utf8')
+    if (actual === length) return candidate
+    length = actual
+  }
+}
+
+test('PAX local/global headers, GNU long names/links, zstd layers, and POSIX last-entry-wins work', () => {
+  const longPath = `opt/${'very-long-segment-'.repeat(16)}config.json`
+  const longLink = `usr/lib/${'deep-symlink-target-'.repeat(8)}libcrypto.so`
+  const paxPayload = 'pax-sized-payload-content'
+  const archive = tar([
+    { name: 'PaxHeader/global', content: paxRecord('mtime', '1700000000.5'), type: 'g' },
+    {
+      name: 'PaxHeader/entry',
+      content: `${paxRecord('path', longPath)}${paxRecord('size', String(Buffer.byteLength(paxPayload)))}`,
+      type: 'x',
+    },
+    { name: 'truncated-ustar-name', content: paxPayload, type: '0' },
+    { name: '././@LongLink', content: `${longPath}-gnu\0`, type: 'L' },
+    { name: '././@LongLink', content: `${longLink}\0`, type: 'K' },
+    { name: 'short-link', content: '', type: '2', linkname: 'short' },
+    { name: 'dup/file.txt', content: 'first-version', type: '0' },
+    { name: 'dup/file.txt', content: 'second-version-wins', type: '0' },
+  ])
+  const entries = readTarEntries(archive, DEFAULT_NORMALIZER_LIMITS)
+  assert.equal(entries.length, 3)
+  assert.equal(entries[0].path, longPath)
+  assert.equal(entries[0].size, Buffer.byteLength(paxPayload))
+  assert.equal(entries[0].mtime, 1700000000)
+  assert.equal(readTarEntryBytes(archive, entries[0]).toString('utf8'), paxPayload)
+  assert.equal(entries[1].path, `${longPath}-gnu`)
+  assert.equal(entries[1].link_target, longLink)
+  assert.equal(entries[1].mtime, 1700000000)
+  assert.equal(entries[2].path, 'dup/file.txt')
+  assert.equal(readTarEntryBytes(archive, entries[2]).toString('utf8'), 'second-version-wins')
+
+  if (typeof zstdCompressSync === 'function') {
+    const zstdLayer = zstdCompressSync(tar([
+      { name: 'dup/app.txt', content: 'v1' },
+      { name: 'dup/app.txt', content: 'v2-zstd' },
+    ]))
+    const layout = ociLayout({ layers: [zstdLayer], rawLayerBlobs: true })
+    const normalized = normalizeOciLayout(zstdCompressSync(layout), DEFAULT_NORMALIZER_LIMITS)
+    assert.equal(normalized.format, 'oci-layout')
+    assert.equal(normalized.layers.length, 1)
+    assert.equal(normalized.layers[0].entries.length, 1)
+    assert.equal(normalized.layers[0].entries[0].path, 'dup/app.txt')
+    assert.equal(normalized.layers[0].entries[0].size, Buffer.byteLength('v2-zstd'))
+  }
+})
+
+test('malformed PAX records and dangling metadata extension headers are rejected explicitly', () => {
+  for (const type of ['x', 'g']) {
     assert.throws(
       () => readTarEntries(tar([{ name: 'metadata', content: 'path=value\n', type }]), DEFAULT_NORMALIZER_LIMITS),
-      /unsupported tar metadata extension/i,
+      /PAX extended header/i,
+    )
+  }
+  for (const type of ['L', 'K']) {
+    assert.throws(
+      () => readTarEntries(tar([{ name: 'metadata', content: 'long/target/path\0', type }]), DEFAULT_NORMALIZER_LIMITS),
+      /unconsumed tar metadata extension header/i,
     )
   }
 })

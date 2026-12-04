@@ -168,14 +168,14 @@ function sameRetirementSnapshot(left, right) {
 }
 
 function samePublishedOwner(left, right) {
-  return sameFileIdentity(left.info, right.info)
+  return left.info.dev === right.info.dev
     && left.info.size === right.info.size
     && left.bytes.equals(right.bytes)
     && left.owner.owner_id === right.owner.owner_id
 }
 
 function samePublishedRetirement(left, right) {
-  return sameFileIdentity(left.info, right.info)
+  return left.info.dev === right.info.dev
     && left.info.size === right.info.size
     && left.bytes.equals(right.bytes)
     && left.retirement.retirement_id === right.retirement.retirement_id
@@ -592,10 +592,28 @@ async function inspectLockState(lockPath, expected) {
 
   if (ownerEntry !== undefined && retirementEntries.length === 0) {
     const owner = await readOwnerSnapshot(childPath(lockPath, OWNER_FILE), [1n, 2n], expected)
-    if (owner.info.nlink === 1n) {
-      return finishLockInspection(lock, { state: 'OWNED', owner })
-    }
     const claimTemporary = claimTemporaryPath(dirname(lockPath), owner.owner)
+    if (owner.info.nlink === 1n) {
+      let copiedStageExists = false
+      try {
+        await lstat(claimTemporary, { bigint: true })
+        copiedStageExists = true
+      } catch (cause) {
+        if (cause?.code !== 'ENOENT') throw cause
+      }
+      if (!copiedStageExists) {
+        return finishLockInspection(lock, { state: 'OWNED', owner })
+      }
+      const temporary = await readOwnerSnapshot(claimTemporary, [1n], expected)
+      if (!samePublishedOwner(owner, temporary)) {
+        throw ownerError('UNLEASH_SWARM_OWNER_RECORD_UNSAFE', 'swarm owner claim has an unexplained stage alias')
+      }
+      return finishLockInspection(lock, {
+        state: 'CLAIM_PUBLICATION_TAIL',
+        owner,
+        temporary,
+      })
+    }
     const temporary = await readOwnerSnapshot(claimTemporary, [2n], expected)
     if (!sameOwnerSnapshot(owner, temporary)) {
       throw ownerError('UNLEASH_SWARM_OWNER_RECORD_UNSAFE', 'swarm owner claim has an unexplained hard-link alias')
@@ -631,6 +649,21 @@ async function inspectLockState(lockPath, expected) {
       )
       if (!sameRetirementSnapshot(retiring, temporary)) {
         throw ownerError('UNLEASH_SWARM_OWNER_RECORD_UNSAFE', 'swarm owner retirement has an unexplained hard-link alias')
+      }
+    } else {
+      const stageCandidate = retirementTemporaryPath(dirname(lockPath), retiring.retirement)
+      let stageExists = false
+      try {
+        await lstat(stageCandidate, { bigint: true })
+        stageExists = true
+      } catch (cause) {
+        if (cause?.code !== 'ENOENT') throw cause
+      }
+      if (stageExists) {
+        temporary = await readRetirementSnapshot(stageCandidate, [1n], expected)
+        if (!samePublishedRetirement(retiring, temporary)) {
+          throw ownerError('UNLEASH_SWARM_OWNER_RECORD_UNSAFE', 'swarm owner retirement has an unexplained stage alias')
+        }
       }
     }
     retirements.push({ retiring, temporary })
@@ -900,7 +933,7 @@ async function cleanupWithdrawnOwnerStage(staged) {
   await syncRecoverableDirectoryChange(dirname(verified.path))
 }
 
-async function cleanupStagedRetirement(staged) {
+async function cleanupStagedRetirement(staged, destinationPath = undefined) {
   let current
   try {
     current = await readRetirementSnapshot(staged.path, [1n], {
@@ -910,6 +943,18 @@ async function cleanupStagedRetirement(staged) {
   } catch (cause) {
     if (cause?.cause?.code === 'ENOENT' || cause?.code === 'ENOENT') return
     throw cause
+  }
+  if (destinationPath !== undefined) {
+    let destinationExists = false
+    try {
+      await lstat(destinationPath, { bigint: true })
+      destinationExists = true
+    } catch (cause) {
+      if (cause?.code !== 'ENOENT') throw cause
+    }
+    if (destinationExists) {
+      throw ownerError('UNLEASH_SWARM_OWNER_CHANGED', 'staged swarm owner retirement was already published')
+    }
   }
   if (!sameRetirementSnapshot(current, staged)) {
     throw ownerError('UNLEASH_SWARM_OWNER_CHANGED', 'staged swarm owner retirement changed before cleanup')
@@ -1049,7 +1094,10 @@ async function withdrawTentativeOwnerClaim(lockPath, empty, staged, dependencies
       else throw cause
     }
     if (stageExists) {
-      throw ownerError('UNLEASH_SWARM_OWNER_RECORD_UNSAFE', 'settled tentative swarm owner claim retained an unexpected private stage')
+      temporary = await readOwnerSnapshot(staged.path, [1n], expected)
+      if (!samePublishedOwner(current, temporary)) {
+        throw ownerError('UNLEASH_SWARM_OWNER_RECORD_UNSAFE', 'settled tentative swarm owner claim retained an unexpected private stage')
+      }
     }
   }
 
@@ -1066,7 +1114,7 @@ async function withdrawTentativeOwnerClaim(lockPath, empty, staged, dependencies
     throw ownerError('UNLEASH_SWARM_OWNER_CHANGED', 'tentative swarm owner claim changed before withdrawal')
   }
   if (temporary !== undefined) {
-    const verifiedTemporary = await readOwnerSnapshot(staged.path, [2n], expected)
+    const verifiedTemporary = await readOwnerSnapshot(staged.path, [temporary.info.nlink], expected)
     if (!sameOwnerSnapshot(verifiedTemporary, temporary)) {
       throw ownerError('UNLEASH_SWARM_OWNER_CHANGED', 'tentative swarm owner private stage changed before withdrawal')
     }
@@ -1439,7 +1487,18 @@ async function cleanupAcquireRetirementTransition(inspected, expected, transitio
       else throw cause
     }
     if (stageExists) {
-      throw ownerError('UNLEASH_SWARM_OWNER_RECORD_UNSAFE', 'settled acquisition retirement retained an unexpected private stage')
+      const temporary = await readRetirementSnapshot(stage.path, [1n], expected)
+      if (!samePublishedRetirement(temporary, current)) {
+        throw ownerError('UNLEASH_SWARM_OWNER_RECORD_UNSAFE', 'settled acquisition retirement retained an unexpected private stage')
+      }
+      try {
+        await unlink(temporary.path)
+      } catch (cause) {
+        if (cause?.code !== 'ENOENT') {
+          throw ownerError('UNLEASH_SWARM_OWNER_CHANGED', 'acquisition retirement stage could not be removed', cause)
+        }
+      }
+      await syncRecoverableDirectoryChange(dirname(temporary.path))
     }
   }
 
@@ -1548,7 +1607,7 @@ async function publishRetirementClaim(inspected, staged, dependencies, onVisible
       throw cause
     }
     try {
-      await cleanupStagedRetirement(staged)
+      await cleanupStagedRetirement(staged, destination)
     } catch (cleanupCause) {
       throw ownerError(
         'UNLEASH_SWARM_OWNER_CHANGED',

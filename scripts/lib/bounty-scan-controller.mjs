@@ -101,9 +101,9 @@ async function loadScope(bundlePath, { now }) {
   return (await validateBountyBundle(bundlePath, { now })).scope
 }
 
-export async function loadBountyScanOobBinding(bundlePath) {
+export async function loadBountyScanOobBinding(bundlePath, { oobServerHost = null } = {}) {
   const session = JSON.parse(await readFile(join(bundlePath, OOB_SESSION_FILE), 'utf8'))
-  assertValidOobSession(session)
+  assertValidOobSession(session, { oobServerHost })
   return {
     backend: session.backend,
     server: session.server,
@@ -122,6 +122,7 @@ export async function runScan({
   // Supplied by the caller when ssrf-oob is active: mints a correlated host and
   // later reads back what the listener saw. P4 does not reach into P7 itself.
   oob = null,
+  oobServerHost = null,
   fetchImpl = fetch,
   env = process.env,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -167,11 +168,12 @@ export async function runScan({
   if (requestPlan.note !== null) coverageNotes.push(requestPlan.note)
   const crafted = activeClasses.includes('error-injection')
     || activeClasses.includes('ssrf-oob')
+  const allowMutation = scope.authorization?.permissions?.mutation === true
   if (crafted) {
     const unsafeRequest = requestPlan.items.find((request) =>
-      bountyScanStateChangingReason(request) !== null)
+      bountyScanStateChangingReason(request, { allowMutation }) !== null)
     if (unsafeRequest !== undefined) {
-      const reason = bountyScanStateChangingReason(unsafeRequest)
+      const reason = bountyScanStateChangingReason(unsafeRequest, { allowMutation })
       throw new Error(
         `bounty scan refuses state-changing captured ${reason}; use the mutation campaign`,
       )
@@ -189,7 +191,7 @@ export async function runScan({
     throw new Error('ssrf-oob requires a concrete OOB adapter and bound session')
   }
   const oobBinding = activeClasses.includes('ssrf-oob') && oob !== null
-    ? await loadBountyScanOobBinding(bundlePath)
+    ? await loadBountyScanOobBinding(bundlePath, { oobServerHost })
     : null
   const exactPlan = crafted
     ? buildBountyScanPlan({
@@ -567,8 +569,8 @@ export async function runScan({
       for (const observation of scanResponse({
         url: request.url,
         status: first.status,
-        headers: { 'content-type': first.contentType ?? '' },
-        body: baselineBody,
+        headers: first.headers ?? { 'content-type': first.contentType ?? '' },
+        body: first.rawBody ?? baselineBody,
       })) {
         passive.push(observation)
       }

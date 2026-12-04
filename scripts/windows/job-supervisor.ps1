@@ -36,7 +36,7 @@ namespace LastAperture.WindowsProcess
     internal sealed class CaptureBudget
     {
         private readonly object gate = new object();
-        private readonly IntPtr job;
+        private IntPtr job;
         private long remaining;
         private bool exceeded;
         private bool failed;
@@ -45,6 +45,14 @@ namespace LastAperture.WindowsProcess
         {
             job = jobHandle;
             remaining = maximumBytes;
+        }
+
+        internal void DetachJobHandle()
+        {
+            lock (gate)
+            {
+                job = IntPtr.Zero;
+            }
         }
 
         internal bool Exceeded
@@ -84,7 +92,8 @@ namespace LastAperture.WindowsProcess
                             if (accepted != count && !exceeded)
                             {
                                 exceeded = true;
-                                Native.TerminateJobObject(job, Native.CONTROLLER_TERMINATION_CODE);
+                                if (job != IntPtr.Zero)
+                                    Native.TerminateJobObject(job, Native.CONTROLLER_TERMINATION_CODE);
                             }
                         }
                     }
@@ -96,7 +105,8 @@ namespace LastAperture.WindowsProcess
                 lock (gate)
                 {
                     failed = true;
-                    Native.TerminateJobObject(job, Native.CONTROLLER_TERMINATION_CODE);
+                    if (job != IntPtr.Zero)
+                        Native.TerminateJobObject(job, Native.CONTROLLER_TERMINATION_CODE);
                 }
             }
         }
@@ -560,6 +570,7 @@ namespace LastAperture.WindowsProcess
             finally
             {
                 result.DurationMs = clock.ElapsedMilliseconds;
+                if (capture != null) capture.DetachJobHandle();
                 if (job != IntPtr.Zero) CloseHandle(job);
                 if (processInfo.hThread != IntPtr.Zero) CloseHandle(processInfo.hThread);
                 if (processInfo.hProcess != IntPtr.Zero) CloseHandle(processInfo.hProcess);
@@ -622,7 +633,47 @@ try {
     $environment.Add([string]$entry.Key, [string]$entry.Value)
   }
 
-  Add-Type -TypeDefinition $nativeSource -Language CSharp
+  if (-not ('LastAperture.WindowsProcess.Native' -as [type])) {
+    $sourceBytes = [System.Text.Encoding]::UTF8.GetBytes($nativeSource)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+      $hashHex = ([System.BitConverter]::ToString($sha.ComputeHash($sourceBytes))).Replace('-', '').ToLowerInvariant().Substring(0, 24)
+    } finally {
+      $sha.Dispose()
+    }
+    $cacheDir = Join-Path ([IO.Path]::GetTempPath()) 'last-aperture-native-cache'
+    $cachedDll = Join-Path $cacheDir "JobSupervisor.$hashHex.dll"
+    $loadedFromCache = $false
+    if (Test-Path -LiteralPath $cachedDll) {
+      try {
+        Add-Type -Path $cachedDll
+        $loadedFromCache = $true
+      } catch {
+        $loadedFromCache = $false
+      }
+    }
+    if (-not $loadedFromCache) {
+      try {
+        [void][IO.Directory]::CreateDirectory($cacheDir)
+        $tempDll = Join-Path $cacheDir ("JobSupervisor.$hashHex." + [Guid]::NewGuid().ToString('N') + '.dll')
+        Add-Type -TypeDefinition $nativeSource -Language CSharp -OutputAssembly $tempDll
+        try {
+          [IO.File]::Move($tempDll, $cachedDll)
+        } catch {
+          Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $cachedDll) {
+          Add-Type -Path $cachedDll
+          $loadedFromCache = $true
+        }
+      } catch {
+        $loadedFromCache = $false
+      }
+    }
+    if (-not $loadedFromCache -and -not ('LastAperture.WindowsProcess.Native' -as [type])) {
+      Add-Type -TypeDefinition $nativeSource -Language CSharp
+    }
+  }
   $batchBridge = if ($null -eq $request.batch_bridge) { $null } else { [string]$request.batch_bridge }
   $stopMarker = if ($null -eq $request.stop_marker_path) { $null } else { [string]$request.stop_marker_path }
   $nativeResult = [LastAperture.WindowsProcess.Native]::Run(

@@ -353,9 +353,15 @@ async function publishCreateOnly(source, destination, {
   directory = false,
   afterVisible,
 } = {}) {
-  if (!directory || process.platform === 'win32') {
+  if (!directory) {
     await publishFileCreateOnlyDurably(source, destination, { afterVisible })
     return
+  }
+  const existing = await pathMetadata(destination)
+  if (existing !== null) {
+    const error = new Error(`destination already exists: ${destination}`)
+    error.code = 'EEXIST'
+    throw error
   }
   await rename(source, destination)
   await afterVisible?.()

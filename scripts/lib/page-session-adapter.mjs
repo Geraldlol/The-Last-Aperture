@@ -173,6 +173,16 @@ function assertSemantics(value) {
     )
   }
   if (
+    value.source.type === 'DOM_META'
+    && typeof value.source.attribute === 'string'
+    && /^on/iu.test(value.source.attribute)
+  ) {
+    throw adapterError(
+      'PAGE_SESSION_ADAPTER_INVALID',
+      'page session adapter DOM_META attribute must not name an event handler',
+    )
+  }
+  if (
     value.source.extraction.mode === 'JSON_POINTER'
       && decodedPointerSegments(value.source.extraction.pointer)
         .some((segment) => BLOCKED_POINTER_SEGMENTS.has(segment))

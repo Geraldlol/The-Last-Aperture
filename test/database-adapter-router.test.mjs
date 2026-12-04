@@ -157,15 +157,93 @@ for (const confidence of ['medium', 'low']) {
   })
 }
 
-test('unknown versions and deployment variants force conservative routing', () => {
+test('unknown deployment variants force conservative routing while unknown engine_version routes stable rules only', () => {
   for (const profile of [
-    validProfile({ engine_version: 'unknown' }),
     validProfile({ deployment_variant: 'unknown' }),
     validProfile({ deployment_variant: 'postgresql-compatible-mystery' }),
+    validProfile({ engine_version: '' }),
   ]) {
     const result = routeDatabaseAdapter(profile)
     assert.equal(result.adapter_id, 'inventory-only')
     assert.equal(result.verification_status, 'UNPROVEN')
+  }
+
+  const stableUnknownVersion = routeDatabaseAdapter(validProfile({
+    engine_version: 'unknown',
+    deployment_variant: 'aws-rds',
+  }))
+  assert.equal(stableUnknownVersion.selection_status, 'SELECTED')
+  assert.equal(stableUnknownVersion.adapter_id, 'postgresql')
+  assert.equal(stableUnknownVersion.engine_version, 'unknown')
+  assert.equal(stableUnknownVersion.deployment_variant, 'postgresql-managed')
+  assert.ok(stableUnknownVersion.reasons.some(
+    ({ code }) => code === 'engine-version-unknown-stable-only',
+  ))
+
+  const versionSensitiveUnknownVersion = routeDatabaseAdapter(
+    validProfile({ engine_version: 'unknown' }),
+    { semanticSensitivity: 'version-sensitive' },
+  )
+  assert.equal(versionSensitiveUnknownVersion.adapter_id, 'inventory-only')
+  assert.equal(versionSensitiveUnknownVersion.verification_status, 'UNPROVEN')
+  assert.ok(versionSensitiveUnknownVersion.reasons.some(
+    ({ code }) => code === 'unknown-engine-version',
+  ))
+})
+
+test('all cloud and container deployment variants emitted by database-discovery route cleanly', () => {
+  const discoveryPairs = [
+    ['postgresql', 'aws-rds', 'postgresql-managed'],
+    ['postgresql', 'aws-rds-cluster', 'postgresql-managed'],
+    ['postgresql', 'azure-postgresql-flexible-server', 'postgresql-managed'],
+    ['postgresql', 'google-cloud-sql', 'postgresql-managed'],
+    ['postgresql', 'neon', 'postgresql-managed'],
+    ['postgresql', 'vercel-postgres', 'postgresql-managed'],
+    ['postgresql', 'supabase', 'supabase'],
+    ['postgresql', 'cloudnative-pg', 'postgresql-self-managed'],
+    ['postgresql', 'container', 'postgresql-self-managed'],
+    ['mysql', 'aws-rds', 'mysql-managed'],
+    ['mysql', 'aws-rds-cluster', 'mysql-managed'],
+    ['mysql', 'azure-mysql-flexible-server', 'mysql-managed'],
+    ['mysql', 'google-cloud-sql', 'mysql-managed'],
+    ['mysql', 'planetscale', 'mysql-managed'],
+    ['mysql', 'container', 'mysql-self-managed'],
+    ['mariadb', 'aws-rds', 'mariadb-managed'],
+    ['mariadb', 'container', 'mariadb-self-managed'],
+    ['sqlite', 'libsql', 'sqlite-embedded'],
+    ['sqlite', 'cloudflare-d1', 'sqlite-embedded'],
+    ['sqlite', 'container', 'sqlite-file'],
+    ['mongodb', 'percona-mongodb-operator', 'mongodb-self-managed'],
+    ['mongodb', 'azure-cosmos-db', 'mongodb-managed'],
+    ['mongodb', 'container', 'mongodb-self-managed'],
+    ['redis', 'upstash', 'redis-managed'],
+    ['redis', 'aws-elasticache', 'redis-managed'],
+    ['redis', 'azure-cache-for-redis', 'redis-managed'],
+    ['redis', 'azure-managed-redis', 'redis-managed'],
+    ['redis', 'google-cloud-memorystore', 'redis-managed'],
+    ['redis', 'redis-operator', 'redis-self-managed'],
+    ['redis', 'container', 'redis-self-managed'],
+    ['firestore', 'firebase', 'firestore-native'],
+    ['firestore', 'google-cloud', 'firestore-native'],
+    ['dynamodb', 'aws', 'dynamodb-aws'],
+    ['dynamodb', 'google-cloud', 'dynamodb-compatible-managed'],
+    ['elasticsearch', 'aws', 'elastic-cloud'],
+    ['opensearch', 'aws', 'amazon-opensearch-service'],
+    ['bigquery', 'google-cloud', 'bigquery-managed'],
+    ['redshift', 'aws', 'redshift-provisioned'],
+    ['snowflake', 'google-cloud', 'snowflake-managed'],
+  ]
+
+  for (const [engine, variant, expectedCanonical] of discoveryPairs) {
+    const routed = routeDatabaseAdapter(validProfile({
+      engine,
+      engine_version: 'unknown',
+      deployment_variant: variant,
+      adapter_id: engine,
+      detection_evidence: [`infra/${engine}.tf:1 declares ${engine} on ${variant}`],
+    }))
+    assert.equal(routed.selection_status, 'SELECTED', `${engine}:${variant}`)
+    assert.equal(routed.deployment_variant, expectedCanonical, `${engine}:${variant}`)
   }
 })
 
@@ -244,6 +322,31 @@ test('version-sensitive semantic metadata requires matching rule and dated HTTPS
     'missing-adapter-rule-id',
     'missing-semantic-source',
   ])
+
+  const unknownForVersionSensitive = validateDatabaseSemanticMetadata({
+    adapter_id: 'postgresql',
+    semantic_sensitivity: 'version-sensitive',
+    adapter_rule_id: 'db.authorization.postgresql.rls-bypass',
+    semantic_source: {
+      url: 'https://www.postgresql.org/docs/16/ddl-rowsecurity.html',
+      verified_on: '2026-07-28',
+    },
+  }, { asOf: '2026-07-28', engineVersion: 'unknown' })
+  assert.equal(unknownForVersionSensitive.valid, false)
+  assert.ok(unknownForVersionSensitive.errors.some(
+    ({ code }) => code === 'unknown-engine-version-for-version-sensitive-rule',
+  ))
+
+  const unknownForStable = validateDatabaseSemanticMetadata({
+    adapter_id: 'postgresql',
+    semantic_sensitivity: 'stable',
+    adapter_rule_id: 'db.authorization.postgresql.rls-bypass',
+    semantic_source: {
+      url: 'https://www.postgresql.org/docs/16/ddl-rowsecurity.html',
+      verified_on: '2026-07-28',
+    },
+  }, { asOf: '2026-07-28', engineVersion: 'unknown' })
+  assert.deepEqual(unknownForStable, { valid: true, errors: [] })
 })
 
 test('semantic metadata rejects adapter mismatch, insecure URLs, and impossible dates', () => {

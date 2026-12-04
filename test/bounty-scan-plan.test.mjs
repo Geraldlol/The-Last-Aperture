@@ -14,6 +14,7 @@ import {
   sanitizeCapturedRequest,
 } from '../scripts/lib/bounty-authz-request.mjs'
 import { resolveIntensityProfile } from '../scripts/lib/bounty-intensity.mjs'
+import { applyPayload, findInsertionPoints } from '../scripts/lib/bounty-scan-insertion.mjs'
 import { ERROR_PROBES } from '../scripts/lib/bounty-scan-oracle.mjs'
 import {
   digestAdversarialPlan,
@@ -189,19 +190,29 @@ test('scan planning applies the exact scope kernel to every selected request', (
   )
 })
 
-test('crafted scanning refuses state-changing methods even when mutation is sealed', () => {
+test('crafted scanning refuses POST/PUT without mutation and permits them when mutation is sealed', () => {
   const post = request()
   post.method = 'POST'
+  const put = request()
+  put.method = 'PUT'
 
   assert.throws(
     () => plan({ requests: [post] }),
     /state-changing.*mutation campaign|mutation campaign.*state-changing/i,
   )
+  assert.throws(
+    () => plan({ requests: [put] }),
+    /state-changing.*mutation campaign|mutation campaign.*state-changing/i,
+  )
 
   const mutationScope = scope()
   mutationScope.authorization.permissions.mutation = true
+  assert.equal(plan({ scope: mutationScope, requests: [post, put] }).limits.max_actions >= 4, true)
+
+  const deleteReq = request()
+  deleteReq.method = 'DELETE'
   assert.throws(
-    () => plan({ scope: mutationScope, requests: [post] }),
+    () => plan({ scope: mutationScope, requests: [deleteReq] }),
     /state-changing.*mutation campaign|mutation campaign.*state-changing/i,
   )
 })
@@ -236,10 +247,14 @@ test('crafted scanning refuses safe-method routes with state-changing semantics'
   }
 })
 
-test('route mutation classification does not treat read-shaped names as actions', () => {
+test('route mutation classification allows /callback, /webhook, /export, /verify and read-shaped names', () => {
   for (const url of [
     'https://api.example.test/archive',
     'https://api.example.test/jobs/run-status',
+    'https://api.example.test/callback?url=https://example.test',
+    'https://api.example.test/webhook?target=https://example.test',
+    'https://api.example.test/export?format=csv',
+    'https://api.example.test/verify?redirect=https://example.test',
   ]) {
     assert.equal(bountyScanStateChangingReason(request(url)), null, url)
   }
@@ -346,4 +361,33 @@ test('OOB session binding accepts only canonical DNS hostnames', () => {
       /canonical DNS hostname/i,
     )
   }
+})
+
+test('JSON insertion points escape and unescape RFC 6901 ~0 and ~1 tokens', () => {
+  const jsonReq = sanitizeCapturedRequest(normalizeCapturedRequest({
+    method: 'POST',
+    url: 'https://api.example.test/webhooks',
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      'meta/callback': {
+        'target~url': 'https://hooks.example.test/receive',
+      },
+    }),
+  }))
+
+  const points = findInsertionPoints(jsonReq)
+  const jsonPoint = points.find((entry) => entry.location === 'json')
+  assert.ok(jsonPoint)
+  assert.equal(jsonPoint.pointer, '/meta~1callback/target~0url')
+  assert.equal(jsonPoint.original, 'https://hooks.example.test/receive')
+
+  const rewritten = applyPayload(jsonReq, jsonPoint, 'https://oob.example.test/hit')
+  assert.deepEqual(JSON.parse(rewritten.body), {
+    'meta/callback': {
+      'target~url': 'https://oob.example.test/hit',
+    },
+  })
 })

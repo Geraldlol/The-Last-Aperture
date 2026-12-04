@@ -380,10 +380,23 @@ test('generated connector executes only contract endpoints with auth metadata, v
   assert.equal(calls.length, before)
 })
 
-test('generated runtime detects file drift relative to its bundled manifest', async (t) => {
+test('generated runtime detects file drift relative to its bundled manifest while tolerating README edits', async (t) => {
   const { root, contractPath } = await fixture(t)
   const out = join(root, 'tampered')
-  await generateNativeConnectorPackage({ contractPath, outPath: out })
+  const generated = await generateNativeConnectorPackage({ contractPath, outPath: out })
+
+  // Internal verification without external expectedManifestSha256 succeeds before edits.
+  const unanchored = await verifyGeneratedConnectorPackage({ packagePath: out })
+  assert.equal(unanchored.status, 'SUCCEEDED')
+  assert.equal(unanchored.manifest_sha256, generated.digest)
+
+  // Editing README.md does not prevent runtime import.
+  const readmePath = join(out, 'README.md')
+  await writeFile(readmePath, `${await readFile(readmePath, 'utf8')}\nOperator notes.\n`, 'utf8')
+  const runtimeAfterReadme = await import(`${pathToFileURL(join(out, 'index.mjs')).href}?case=readme-edited`)
+  assert.ok(runtimeAfterReadme.createConnector)
+
+  // Editing connector.json still fails runtime import.
   const descriptorPath = join(out, 'connector.json')
   await writeFile(descriptorPath, `${await readFile(descriptorPath, 'utf8')} `, 'utf8')
   await assert.rejects(

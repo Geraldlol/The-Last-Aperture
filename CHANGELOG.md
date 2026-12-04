@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Shared `scripts/lib/core/*` primitives (`fs-safe`, `http-decompress`, `lock`, `schema-registry`) consolidating safe local path validation, HTTP `gzip`/`deflate`/`br`/`zstd` decompression, cross-platform process-liveness checks, and cached AJV schema compilation.
+- Public CLI commands `audit triage`, `audit verify-proof`, `engage policy init`, and `engage policy allow`, plus unlocked scope- and digest-gated public workflows across `audit` (`run-provider`, `run-remote`, `publish`, `plan --evidence-bundle`), `acquire`, `bounty`, `database-conformance run`, and `adversarial`.
+- TypeScript (`.ts`, `.mts`, `.cts`) syntax stripping and recursive `--dir` scanning in `source-check`, multi-runtime Docker proof-worker programs (`python3`, `pytest`, `go`, `java`, `cargo`, `dotnet`), and expanded HTTP recon/authed flags (`--header`, `--allow-private-targets`, `--allow-insecure-http`, `--allow-query`, `--retain-body`, `--max-actions`, `--continue-on-auth-status`, `--refresh-credential`, `COOKIE`/`DOM_META` CSRF sources).
+
+### Fixed
+
+- Redacted secrets and PHI before `summariseText` in runtime evidence adapters when `capture_contents` is `false`.
+- Closed IPv4-mapped IPv6 (`::ffff:`) and NAT64 (`64:ff9b::`) SSRF bypasses and `%2f..%2f` path-traversal divergences across JS and Python bounty scope kernels, parameterized SQLite flow queries, and made `node:sqlite` lazy-loaded for Node 20 compatibility.
+- Fixed Windows native performance and handle safety: replaced per-file PowerShell ACL/move spawns with cached `whoami.exe` + `icacls.exe` and native atomic rename/copy-excl fallbacks, cached compiled `job-supervisor.ps1` C# assemblies by SHA-256, detached Job Object handles before `CloseHandle`, and relaxed read-only hardlink/symlink checks on OS/package-manager binaries (`WinSxS`, `pnpm`, Homebrew, Scoop, Winget).
+- Fixed `engage run --profile full` terminal deadlock when optional routes are `UNAVAILABLE`, L3 adversarial checkpoint pause/resume deadlock, `http-recon` crash-replay bug, HTTP/browser `Content-Encoding` decompression, OCI PAX/GNU-longlink/`zstd` archive normalization, and dual-stack IPv4/IPv6 loopback readiness probes in `run-service-proof`.
+
 ## 0.16.0 - 2026-09-16
 
 ### Added
@@ -134,7 +149,6 @@
   all other registered work as explicit gaps. Provider hypothesis execution,
   crawling, authenticated techniques, exploit oracles, repair loops, additional
   target families, and a graphical cockpit remain future work.
-
 ## 0.14.1 - 2026-09-12
 
 ### Added

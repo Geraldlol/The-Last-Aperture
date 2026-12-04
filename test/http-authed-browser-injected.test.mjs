@@ -138,7 +138,7 @@ test('fixed injected fetch uses the current opaque browser session on every requ
   for (const { options } of network.calls) {
     assert.equal(options.method, 'GET')
     assert.equal(options.credentials, 'same-origin')
-    assert.equal(options.redirect, 'error')
+    assert.equal(options.redirect, 'manual')
     assert.equal(options.cache, 'no-store')
     assert.equal(options.body, undefined)
     assert.equal(Object.keys(options.headers ?? {}).some(
@@ -726,13 +726,13 @@ test('fixed injected fetch refuses origin, document, action, and URL drift befor
   }
 })
 
-test('fixed injected fetch refuses redirects and never retries an ambiguous dispatch', async () => {
+test('fixed injected fetch handles manual redirects gracefully and never retries an ambiguous dispatch', async () => {
   const { executeHttpAuthedInjectedFetch } = await injectedApi()
   let calls = 0
   const redirectValue = 'https://other.example.test/SYNTHETIC_REDIRECT_SECRET'
   const fetchImpl = async (_url, options) => {
     calls += 1
-    assert.equal(options.redirect, 'error')
+    assert.equal(options.redirect, 'manual')
     const error = new TypeError(`redirect refused: ${redirectValue}`)
     error.request_may_have_been_sent = true
     throw error
@@ -747,6 +747,53 @@ test('fixed injected fetch refuses redirects and never retries an ambiguous disp
     },
   )
   assert.equal(calls, 1)
+
+  const opaqueRedirectFetch = async () => ({
+    type: 'opaqueredirect',
+    status: 0,
+    redirected: false,
+    headers: new Headers(),
+    body: null,
+  })
+  const opaqueResult = await executeHttpAuthedInjectedFetch(
+    command(),
+    runtime({ fetchImpl: opaqueRedirectFetch }, { fetchImpl: opaqueRedirectFetch }),
+  )
+  assert.equal(opaqueResult.outcome, 'OBSERVED')
+  assert.equal(opaqueResult.status, 302)
+  assert.equal(opaqueResult.redirected, true)
+
+  const browserDecodedFetch = async () => new Response('{"ok":true}', {
+    status: 200,
+    headers: {
+      'content-encoding': 'gzip',
+      'content-security-policy': "default-src 'self'",
+      'content-type': 'application/json',
+      'strict-transport-security': 'max-age=63072000',
+      'x-content-type-options': 'nosniff',
+      'x-frame-options': 'DENY',
+    },
+  })
+  const decodedResult = await executeHttpAuthedInjectedFetch(
+    command({ observe_response: true }),
+    runtime({ fetchImpl: browserDecodedFetch }, { fetchImpl: browserDecodedFetch }),
+  )
+  assert.equal(decodedResult.body_decoded_by_browser, true)
+  assert.deepEqual(decodedResult.header_names, [
+    'content-encoding',
+    'content-security-policy',
+    'content-type',
+    'strict-transport-security',
+    'x-content-type-options',
+    'x-frame-options',
+  ])
+  const observedContentEncoding = decodedResult.response.headers.find(
+    ({ name }) => name === 'content-encoding',
+  )
+  assert.equal(
+    Buffer.from(observedContentEncoding.value_base64, 'base64').toString('utf8'),
+    'identity',
+  )
 })
 
 test('injected fetch preserves its primary transport failure when fetch detaches the request body', async () => {
@@ -1215,4 +1262,77 @@ test('injected fetch rechecks the absolute deadline after synchronous transport 
   )
   assert.equal(fetchCalls, 1)
   assert.equal(requestSignal.aborted, true)
+})
+
+test('injected fetch extracts COOKIE and DOM_META session adapter values into declared CSRF headers', async () => {
+  const { executeHttpAuthedInjectedFetch } = await injectedApi()
+
+  const cookieAdapter = pageSessionAdapter({
+    source: {
+      type: 'COOKIE',
+      key: 'XSRF-TOKEN',
+      extraction: { mode: 'RAW' },
+    },
+    carrier: {
+      type: 'REQUEST_HEADER',
+      name: 'x-xsrf-token',
+    },
+  })
+  const cookieSha = pageSessionAdapterSha256(cookieAdapter)
+  let seenCookieCsrf
+  await executeHttpAuthedInjectedFetch(
+    adapterCommand(cookieAdapter),
+    runtime(
+      {
+        async fetchImpl(_url, options) {
+          seenCookieCsrf = options.headers['x-xsrf-token']
+          return response()
+        },
+      },
+      {
+        preparedSessionAdapterSha256: cookieSha,
+        document: { cookie: 'theme=dark; XSRF-TOKEN=csrf-cookie-12345; other=1' },
+      },
+    ),
+  )
+  assert.equal(seenCookieCsrf, 'csrf-cookie-12345')
+
+  const domMetaAdapter = pageSessionAdapter({
+    source: {
+      type: 'DOM_META',
+      key: 'csrf-token',
+      attribute: 'content',
+      extraction: { mode: 'RAW' },
+    },
+    carrier: {
+      type: 'REQUEST_HEADER',
+      name: 'x-csrf-token',
+    },
+  })
+  const domMetaSha = pageSessionAdapterSha256(domMetaAdapter)
+  let seenMetaCsrf
+  await executeHttpAuthedInjectedFetch(
+    adapterCommand(domMetaAdapter),
+    runtime(
+      {
+        async fetchImpl(_url, options) {
+          seenMetaCsrf = options.headers['x-csrf-token']
+          return response()
+        },
+      },
+      {
+        preparedSessionAdapterSha256: domMetaSha,
+        document: {
+          getElementsByTagName(tag) {
+            assert.equal(tag, 'meta')
+            return [
+              { getAttribute: (attr) => (attr === 'name' ? 'viewport' : 'width=device-width') },
+              { getAttribute: (attr) => (attr === 'name' ? 'csrf-token' : 'meta-csrf-67890') },
+            ]
+          },
+        },
+      },
+    ),
+  )
+  assert.equal(seenMetaCsrf, 'meta-csrf-67890')
 })

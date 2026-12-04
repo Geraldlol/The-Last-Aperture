@@ -55,7 +55,13 @@ function removeOption(args, name) {
   const option = `--${name}`
   for (let index = args.length - 1; index >= 0; index -= 1) {
     if (args[index] === option) {
-      args.splice(index, ['enable-discovery', 'mutation-authorized'].includes(name)
+      args.splice(index, [
+        'enable-discovery',
+        'mutation-authorized',
+        'allow-query-values',
+        'continue-on-auth-status',
+        'refresh-credential',
+      ].includes(name)
         ? 1
         : 2)
     }
@@ -303,11 +309,6 @@ test('JSON shape planner options fail closed unless the allowlist is explicit an
       name: 'key-without-opt-in',
       options: ['--json-shape-key', 'records'],
       pattern: /require --observe-json-shape/i,
-    },
-    {
-      name: 'opt-in-without-key',
-      options: ['--observe-json-shape'],
-      pattern: /requires at least one --json-shape-key/i,
     },
     {
       name: 'invalid-key',
@@ -1014,4 +1015,40 @@ test('human-readable plan, validate, and fixed campaign output preserve assuranc
   assert.match(campaignOutput, /completed actions: 1/)
   assert.match(campaignOutput, new RegExp(`authorization assurance: ${assurance}`))
   assert.match(campaignOutput, new RegExp(`authorization nonclaim: ${nonclaim}`))
+})
+
+test('plan-attested supports --observe-json-shape without --json-shape-key and --allow-query-values for non-synthetic queries', async (t) => {
+  const files = await fixture(t)
+  const args = planAttestedArguments(files)
+  args[args.indexOf('https://bounty.example.test/security/start')] =
+    'https://bounty.example.test/security/start?page=1&limit=25'
+  args.splice(args.indexOf('--json'), 0,
+    '--allow-query-values',
+    '--continue-on-auth-status',
+    '--refresh-credential',
+    '--observe-json-shape',
+    '--json-shape-max-depth', '3',
+  )
+
+  await main(args, {
+    clock: () => NOW,
+    env: { GENERIC_BOUNTY_CREDENTIAL: CREDENTIAL },
+    write: () => {},
+  })
+
+  const scope = JSON.parse(await readFile(files.scopePath, 'utf8'))
+  assert.equal(scope.schema_version, '1.1.0')
+  assert.equal(scope.allow_query_values, true)
+  assert.equal(scope.continue_on_auth_status, true)
+  assert.equal(scope.credential.allow_rotation, true)
+  assert.deepEqual(scope.response_observation, {
+    mode: 'JSON_SHAPE_ONLY',
+    max_depth: 3,
+  })
+  const verified = await readAndVerifyHttpAuthedAuthorization({
+    scopePath: files.scopePath,
+    requiredMode: 'OPERATOR_ATTESTED_AUTHED',
+    now: NOW,
+  })
+  assert.equal(verified.scope.requests[0].url, 'https://bounty.example.test/security/start?page=1&limit=25')
 })

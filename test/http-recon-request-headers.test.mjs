@@ -3,6 +3,7 @@ import { test } from 'node:test'
 
 import {
   createHttpReconRequestHeaderDescriptor,
+  parseHttpReconHeaderInput,
   resolveHttpReconRequestHeaders,
 } from '../scripts/lib/http-recon-request-headers.mjs'
 
@@ -45,4 +46,37 @@ test('unknown, method-mismatched, and forged profiles fail closed', () => {
     () => resolveHttpReconRequestHeaders({ descriptor, method: 'GET' }),
     /descriptor|digest/i,
   )
+})
+
+test('custom request headers are hash-bound while hop-by-hop and smuggling headers fail closed', () => {
+  const parsed = parseHttpReconHeaderInput('X-Probe-Token: alpha-123')
+  assert.deepEqual(parsed, ['x-probe-token', 'alpha-123'])
+
+  const descriptor = createHttpReconRequestHeaderDescriptor({
+    method: 'GET',
+    customHeaders: ['X-Probe-Token: alpha-123', 'Accept: application/json'],
+  })
+  assert.equal(descriptor.profile, 'custom-headers-v1')
+  assert.deepEqual(descriptor.names, ['accept', 'x-probe-token'])
+  assert.deepEqual(resolveHttpReconRequestHeaders({ descriptor, method: 'GET' }), {
+    accept: 'application/json',
+    'x-probe-token': 'alpha-123',
+  })
+
+  for (const unsafeHeader of [
+    'Host: evil.example',
+    'Content-Length: 5',
+    'Transfer-Encoding: chunked',
+    'Connection: keep-alive',
+    'Upgrade: websocket',
+    'Proxy-Authorization: Basic dGVzdA==',
+    'Bad Header : value',
+    'X-Test: bad\r\nInjected: 1',
+  ]) {
+    assert.throws(
+      () => parseHttpReconHeaderInput(unsafeHeader),
+      /header|forbidden|smuggling|hop-by-hop|whitespace|control/i,
+      unsafeHeader,
+    )
+  }
 })

@@ -19,6 +19,124 @@ FIXTURE_DIR = pathlib.Path(__file__).resolve().parent.parent / "fixtures" / "bou
 FIXTURES = FIXTURE_DIR / "scope-kernel-cases.json"
 USER_AGENT_FIXTURES = FIXTURE_DIR / "user-agent-cases.json"
 
+ADVERSARIAL_PATH_SCOPE = {
+    "scope_rules": {
+        "allow": [
+            {
+                "rule_id": "allow-api",
+                "host_kind": "exact",
+                "host": "api.example.com",
+                "path_prefix": "/api",
+            }
+        ],
+        "deny": [
+            {
+                "rule_id": "deny-api-admin",
+                "host_kind": "exact",
+                "host": "api.example.com",
+                "path_prefix": "/api/admin",
+            }
+        ],
+    }
+}
+
+ADVERSARIAL_EXTRA_CASES = [
+    {
+        "case_id": "ipv4-mapped-loopback-dotted-denied",
+        "candidate": "http://[::ffff:127.0.0.1]/",
+        "expect": "DENY",
+        "expect_reason": "private-target-not-sealed",
+    },
+    {
+        "case_id": "ipv4-mapped-loopback-hex-denied",
+        "candidate": "http://[::ffff:7f00:1]/",
+        "expect": "DENY",
+        "expect_reason": "private-target-not-sealed",
+    },
+    {
+        "case_id": "ipv4-mapped-metadata-dotted-denied",
+        "candidate": "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "expect": "DENY",
+        "expect_reason": "private-target-not-sealed",
+    },
+    {
+        "case_id": "ipv4-mapped-metadata-hex-denied",
+        "candidate": "http://[::ffff:a9fe:a9fe]/latest/meta-data/",
+        "expect": "DENY",
+        "expect_reason": "private-target-not-sealed",
+    },
+    {
+        "case_id": "ipv4-mapped-rfc1918-10-denied",
+        "candidate": "http://[::ffff:10.0.0.1]/",
+        "expect": "DENY",
+        "expect_reason": "private-target-not-sealed",
+    },
+    {
+        "case_id": "ipv4-mapped-rfc1918-192-denied",
+        "candidate": "http://[::ffff:192.168.1.1]/",
+        "expect": "DENY",
+        "expect_reason": "private-target-not-sealed",
+    },
+    {
+        "case_id": "ipv4-mapped-rfc1918-172-denied",
+        "candidate": "http://[::ffff:172.16.0.1]/",
+        "expect": "DENY",
+        "expect_reason": "private-target-not-sealed",
+    },
+    {
+        "case_id": "ipv4-mapped-cgnat-100-64-denied",
+        "candidate": "http://[::ffff:100.64.0.1]/",
+        "expect": "DENY",
+        "expect_reason": "private-target-not-sealed",
+    },
+    {
+        "case_id": "nat64-private-loopback-denied",
+        "candidate": "http://[64:ff9b::127.0.0.1]/",
+        "expect": "DENY",
+        "expect_reason": "private-target-not-sealed",
+    },
+    {
+        "case_id": "nat64-private-metadata-denied",
+        "candidate": "http://[64:ff9b::169.254.169.254]/",
+        "expect": "DENY",
+        "expect_reason": "private-target-not-sealed",
+    },
+    {
+        "case_id": "nat64-private-rfc1918-denied",
+        "candidate": "http://[64:ff9b::10.0.0.1]/",
+        "expect": "DENY",
+        "expect_reason": "private-target-not-sealed",
+    },
+    {
+        "case_id": "percent-encoded-slash-traversal-escape-denied",
+        "candidate": "https://api.example.com/api/v1%2f..%2f..%2fadmin",
+        "scope": ADVERSARIAL_PATH_SCOPE,
+        "expect": "DENY",
+        "expect_reason": "candidate-unlisted",
+    },
+    {
+        "case_id": "percent-encoded-uppercase-slash-traversal-escape-denied",
+        "candidate": "https://api.example.com/api/v1%2F..%2F..%2Fadmin",
+        "scope": ADVERSARIAL_PATH_SCOPE,
+        "expect": "DENY",
+        "expect_reason": "candidate-unlisted",
+    },
+    {
+        "case_id": "percent-encoded-dot-and-slash-traversal-escape-denied",
+        "candidate": "https://api.example.com/api/v1%2f%2e%2e%2f%2e%2e%2fadmin",
+        "scope": ADVERSARIAL_PATH_SCOPE,
+        "expect": "DENY",
+        "expect_reason": "candidate-unlisted",
+    },
+    {
+        "case_id": "percent-encoded-slash-segment-split-deny-preserved",
+        "candidate": "https://api.example.com/api/admin%2fsecret/../users",
+        "scope": ADVERSARIAL_PATH_SCOPE,
+        "expect": "DENY",
+        "expect_reason": "explicit-deny-rule",
+    },
+]
+
 
 def user_agent_suite() -> dict:
     """The identifying marker is the second boundary both languages implement.
@@ -53,10 +171,12 @@ def main() -> int:
     scope = suite["scope"]
     results = []
     mismatches = []
-    for case in suite["cases"]:
-        actual = decide_scope(scope, case["candidate"])
+    for case in [*suite["cases"], *ADVERSARIAL_EXTRA_CASES]:
+        case_scope = case.get("scope", scope)
+        actual = decide_scope(case_scope, case["candidate"])
         entry = {
             "case_id": case["case_id"],
+            "candidate": case["candidate"],
             "decision": actual["decision"],
             "reason": actual["reason"],
             "expected_decision": case["expect"],

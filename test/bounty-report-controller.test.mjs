@@ -188,3 +188,73 @@ test('report filenames are stable, ordered, and filesystem safe', async () => {
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('drafts reports from scan-findings.json alongside declining NO_SIGNAL and non-secret leads', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bounty-scan-report-'))
+  try {
+    await writeFile(join(dir, 'scope.json'), JSON.stringify({
+      platform: 'yeswehack',
+      engagement_id: 'ywh-acme',
+      program: {
+        program_handle: 'acme-public',
+        policy_url: 'https://yeswehack.com/programs/acme-public',
+        policy_snapshot_sha256: 'a'.repeat(64),
+      },
+      authorization: { permissions: { rate_limit_rps: 5 } },
+      validity: { not_before: '2026-08-21T00:00:00.000Z', not_after: '2026-11-21T00:00:00.000Z' },
+      scope_rules: { allow: [], deny: [] },
+    }, null, 2), 'utf8')
+    await writeFile(join(dir, 'scan-findings.json'), JSON.stringify({
+      schema_version: '1.0.0',
+      results: [
+        {
+          url: 'https://api.acme.example/api/search?q=x',
+          method: 'GET',
+          insertion: 'query:q',
+          probe: 'single-quote',
+          class: 'error-injection',
+          status: 500,
+          verdict: 'INJECTION_ERROR_CANDIDATE',
+          rationale: 'provoked SQL error',
+        },
+        {
+          url: 'https://api.acme.example/api/stable?q=x',
+          method: 'GET',
+          insertion: 'query:q',
+          probe: 'single-quote',
+          class: 'error-injection',
+          status: 200,
+          verdict: 'NO_SIGNAL',
+          rationale: 'no difference',
+        },
+      ],
+      passive: [
+        {
+          url: 'https://api.acme.example/api/config',
+          status: 200,
+          kind: 'secret',
+          rule_id: 'aws-access-key-id',
+          label: 'AWS access key id',
+          redacted: 'AKIA***LE (20 chars)',
+          occurrences: 1,
+        },
+        {
+          url: 'https://api.acme.example/api/config',
+          status: 200,
+          kind: 'information-disclosure',
+          rule_id: 'x-powered-by',
+          label: 'x-powered-by discloses implementation detail',
+          value: 'Express',
+          occurrences: 1,
+        },
+      ],
+      summary: {},
+    }, null, 2), 'utf8')
+    const result = await draftAuthzReports({ bundlePath: dir, registry: REGISTRY, now: NOW, env: ENV })
+    assert.equal(result.drafted, 2)
+    assert.equal(result.declined.length, 2)
+    assert.equal(result.status, 'DRAFTED_PENDING_REVIEW')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

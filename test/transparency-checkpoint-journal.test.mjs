@@ -662,14 +662,22 @@ test('malformed chains, invalid proofs, unexpected files, and unsafe links fail 
   )
   await hardLinkJournal.advance({ checkpoint: first })
   await hardLinkJournal.close()
-  await hardLink(
-    join(hardLinkDirectory, '0000000000000000.checkpoint-journal.json'),
-    join(hardLinkDirectory, '0000000000000001.checkpoint-journal.json'),
-  )
-  await assert.rejects(
-    openTransparencyCheckpointJournal(journalOptions(hardLinkDirectory, keys)),
-    /regular non-symlink|link count|unsafe/i,
-  )
+  let createdHardLink = false
+  try {
+    await hardLink(
+      join(hardLinkDirectory, '0000000000000000.checkpoint-journal.json'),
+      join(hardLinkDirectory, '0000000000000001.checkpoint-journal.json'),
+    )
+    createdHardLink = true
+  } catch (error) {
+    if (error?.code !== 'EPERM' && error?.code !== 'EACCES') throw error
+  }
+  if (createdHardLink) {
+    await assert.rejects(
+      openTransparencyCheckpointJournal(journalOptions(hardLinkDirectory, keys)),
+      /regular non-symlink|link count|unsafe/i,
+    )
+  }
 
   const linkDirectory = await temporaryDirectory(t, 'unsafe-link-')
   const linkJournal = await openTransparencyCheckpointJournal(

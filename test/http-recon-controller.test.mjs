@@ -51,6 +51,19 @@ function writePrivateFixture(path, data) {
   return writeFile(path, data, { mode: 0o600 })
 }
 
+async function tryHardLinkOrSkip(t, existingPath, newPath) {
+  try {
+    await link(existingPath, newPath)
+    return true
+  } catch (error) {
+    if (['EPERM', 'EACCES'].includes(error?.code)) {
+      t.skip('this host sandbox does not allow creating test hard links in %TEMP%')
+      return false
+    }
+    throw error
+  }
+}
+
 test('Win32 durable replacement uses a real write-through move instead of directory fsync', {
   skip: process.platform !== 'win32',
 }, async (t) => {
@@ -79,7 +92,9 @@ test('signed authorization controller entry points are absent', () => {
 
 test('HTTP recon rejects hard-linked bundle artifacts before acting on them', async (t) => {
   const value = await attestedFixture(t)
-  await link(join(value.out, 'run.json'), join(value.parent, 'run-alias.json'))
+  if (!(await tryHardLinkOrSkip(t, join(value.out, 'run.json'), join(value.parent, 'run-alias.json')))) {
+    return
+  }
   await assert.rejects(
     nextHttpReconAction({ bundle: value.out, now: value.clock.now }),
     (error) => error.code === 'HTTP_RECON_ARTIFACT_NOT_REGULAR',
@@ -119,6 +134,11 @@ test('HTTP recon rejects bundle and artifact authority that becomes writable by 
       windowsHide: true,
     })
     assert.equal(changed.status, 0, changed.stderr)
+    const verify = spawnSync(icacls, [value.out], { encoding: 'utf8', windowsHide: true })
+    if (!/(?:Everyone|S-1-1-0):/i.test(verify.stdout ?? '')) {
+      t.skip('this host sandbox does not allow granting Everyone ACLs in %TEMP%')
+      return
+    }
     await assert.rejects(
       nextHttpReconAction({ bundle: value.out, now: value.clock.now }),
       (error) => error.code === 'HTTP_RECON_BUNDLE_AUTHORITY_UNSAFE',
@@ -127,11 +147,17 @@ test('HTTP recon rejects bundle and artifact authority that becomes writable by 
 
   await t.test('run artifact', async (t) => {
     const value = await attestedFixture(t)
-    const changed = spawnSync(icacls, [join(value.out, 'run.json'), '/grant', '*S-1-1-0:(W)'], {
+    const runFile = join(value.out, 'run.json')
+    const changed = spawnSync(icacls, [runFile, '/grant', '*S-1-1-0:(W)'], {
       encoding: 'utf8',
       windowsHide: true,
     })
     assert.equal(changed.status, 0, changed.stderr)
+    const verify = spawnSync(icacls, [runFile], { encoding: 'utf8', windowsHide: true })
+    if (!/(?:Everyone|S-1-1-0):/i.test(verify.stdout ?? '')) {
+      t.skip('this host sandbox does not allow granting Everyone ACLs in %TEMP%')
+      return
+    }
     await assert.rejects(
       nextHttpReconAction({ bundle: value.out, now: value.clock.now }),
       (error) => error.code === 'HTTP_RECON_ARTIFACT_AUTHORITY_UNSAFE',
@@ -1917,6 +1943,86 @@ test('finalize preserves a response stop recovered from an ACTION_COMMITTED cras
   assert.equal(validation.valid, true)
 })
 
+test('controller-policy finalize recovers a response stop from an ACTION_COMMITTED crash tail without fabricating operator_id', async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), 'rta-http-recon-controller-crash-tail-'))
+  t.after(() => rm(parent, { recursive: true, force: true }))
+  const out = join(parent, 'bundle')
+  const clock = mutableClock()
+  const targetUrl = 'https://target.example/'
+  const admission = controllerPolicyAdmission(targetUrl, clock.now().toISOString())
+  const planned = await planControllerPolicyHttpReconBundle({
+    targetUrl,
+    controllerPolicyAuthority: admission,
+    out,
+    now: clock.now,
+    randomBytesImpl: () => Buffer.from('abcdef123456', 'hex'),
+  })
+  const authority = planned.run.authorization
+  const transport = attestedTransports()
+  const originalProbe = transport.probeImpl
+  transport.probeImpl = async (options) => {
+    const error = new Error('synthetic controller-policy response stop')
+    error.code = 'HTTP_RECON_STOP_CONDITION'
+    error.condition = 'TARGET_HEALTH_DEGRADED'
+    error.request_may_have_been_sent = true
+    error.result = {
+      ...await originalProbe(options),
+      status: 500,
+    }
+    throw error
+  }
+  const stopped = await runControllerPolicyHttpReconAction({
+    bundle: out,
+    actionId: planned.run.actions[0].action_id,
+    controllerPolicyAuthority: authority,
+    revalidateAuthority: async () => true,
+    now: clock.now,
+    probeImpl: transport.probeImpl,
+  })
+  assert.equal(stopped.run.state, 'STOPPED')
+  const normalStopReason = stopped.run.stop.reason
+
+  const eventPath = join(out, 'events.jsonl')
+  const runPath = join(out, 'run.json')
+  const events = (await readFile(eventPath, 'utf8'))
+    .trimEnd()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  const commitIndex = events.findIndex(({ type }) => type === 'ACTION_COMMITTED')
+  const predecessor = events[commitIndex - 1]
+  const lease = events.find(({ type }) => type === 'ACTION_LEASED')
+
+  const staleRun = JSON.parse(await readFile(runPath, 'utf8'))
+  staleRun.state = 'ACTIVE'
+  staleRun.stop = null
+  staleRun.report = null
+  staleRun.budget = structuredClone(lease.details.budget_before)
+  staleRun.actions[0].state = 'SENT'
+  staleRun.actions[0].completed_at = null
+  staleRun.actions[0].observation_path = null
+  staleRun.actions[0].observation_sha256 = null
+  staleRun.actions[0].error = null
+  staleRun.event_chain = {
+    count: predecessor.sequence,
+    last_sha256: predecessor.record_sha256,
+  }
+  await writeFile(
+    eventPath,
+    `${events.slice(0, commitIndex + 1).map((record) => JSON.stringify(record)).join('\n')}\n`,
+  )
+  await writeFile(runPath, `${JSON.stringify(staleRun, null, 2)}\n`)
+
+  const recovered = await finalizeHttpReconBundle({
+    bundle: out,
+    now: clock.now,
+  })
+  assert.equal(recovered.run.state, 'STOPPED')
+  assert.equal(recovered.run.stop.reason, normalStopReason)
+  assert.equal(Object.hasOwn(recovered.run.stop, 'operator_id'), false)
+  assert.deepEqual(recovered.run.stop, stopped.run.stop)
+  assert.equal((await validateHttpReconBundle({ bundle: out, now: clock.now })).valid, true)
+})
+
 test('finalize adopts an exact fsynced finalization past an active run root', async (t) => {
   const value = await attestedFixture(t)
   const next = await nextHttpReconAction({
@@ -2089,7 +2195,9 @@ test('a dead two-name recon reclaim guard cannot permanently block stale-lock re
     ...owner,
     nonce: '2'.repeat(32),
   }))
-  await link(reclaimTemporary, reclaimPath)
+  if (!(await tryHardLinkOrSkip(t, reclaimTemporary, reclaimPath))) {
+    return
+  }
 
   const finalized = await finalizeHttpReconBundle({ bundle: value.out, now: value.clock.now })
   assert.equal(finalized.run.state, 'STOPPED')
@@ -2570,6 +2678,14 @@ test('stop watcher preserves the owner reason while POSIX publication has two fi
   timeout: 60_000,
 }, async (t) => {
   const value = await attestedFixture(t)
+  const linkProbeSrc = join(value.parent, 'link-probe-src')
+  const linkProbeDst = join(value.parent, 'link-probe-dst')
+  await writePrivateFixture(linkProbeSrc, 'probe')
+  if (!(await tryHardLinkOrSkip(t, linkProbeSrc, linkProbeDst))) {
+    return
+  }
+  await rm(linkProbeDst, { force: true })
+  await rm(linkProbeSrc, { force: true })
   const transport = attestedTransports()
   let confirmSent
   const sent = new Promise((resolvePromise) => { confirmSent = resolvePromise })
@@ -2652,7 +2768,9 @@ test('stop watcher fail-closes an unexplained two-link marker without trusting i
     operator_id: 'operator-002',
     reason: untrustedReason,
   }))
-  await link(stopPath, join(value.parent, 'unexplained-stop-alias'))
+  if (!(await tryHardLinkOrSkip(t, stopPath, join(value.parent, 'unexplained-stop-alias')))) {
+    return
+  }
 
   const transport = attestedTransports()
   const result = await runHttpReconAction({
@@ -2683,7 +2801,9 @@ test('stop watcher bounds publication-alias inspection in a crowded bundle root'
     operator_id: 'operator-002',
     reason: untrustedReason,
   }))
-  await link(stopPath, join(value.parent, 'crowded-stop-alias'))
+  if (!(await tryHardLinkOrSkip(t, stopPath, join(value.parent, 'crowded-stop-alias')))) {
+    return
+  }
   await Promise.all(Array.from({ length: 140 }, (_unused, index) =>
     writeFile(join(value.out, `crowded-entry-${index.toString().padStart(3, '0')}`), 'x')))
 
@@ -2769,4 +2889,132 @@ test('stop marker can still be written when run.json is damaged', async (t) => {
   assert.equal(stopped.engagement_id, null)
   const marker = JSON.parse(await readFile(stopped.path, 'utf8'))
   assert.equal(marker.reason, 'bundle integrity failed; stop all activity')
+})
+
+test('CLI and controller support unlocked GET without --safe-to-get, custom headers, private HTTP, query strings, --max-actions, and --retain-body', async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), 'rta-http-recon-unlocked-'))
+  t.after(() => rm(parent, { recursive: true, force: true }))
+  const out = join(parent, 'bundle')
+  const clock = mutableClock()
+  let output = ''
+
+  await runHttpReconCli([
+    'plan',
+    '--target-url', 'http://127.0.0.1:18080/api/status?verbose=1',
+    '--target-url', 'http://127.0.0.1:18080/api/status?verbose=2',
+    '--method', 'GET',
+    '--header', 'X-Recon-Probe: local-check',
+    '--allow-private-targets',
+    '--allow-insecure-http',
+    '--allow-query',
+    '--retain-body',
+    '--max-actions', '2',
+    '--operator-id', 'operator-001',
+    '--authorized-by', 'Local Owner',
+    '--authorization-reference', 'ticket:LOCAL-1',
+    '--out', out,
+    '--json',
+  ], {
+    now: clock.now,
+    write: (chunk) => { output += chunk },
+  })
+  const plannedRun = JSON.parse(await readFile(join(out, 'run.json'), 'utf8'))
+  assert.equal(plannedRun.actions.length, 2)
+
+  const bodyPayload = Buffer.from('{"status":"ok","items":[1,2,3]}')
+  const localDnsAnswers = [{ address: '127.0.0.1', family: 4 }]
+  const localDnsSha256 = sha256Hex(Buffer.from(JSON.stringify({
+    hostname: '127.0.0.1',
+    answers: localDnsAnswers,
+  }), 'utf8'))
+  const seenProfiles = []
+  const probeImpl = async (options) => {
+    seenProfiles.push(options.requestHeaderProfile)
+    const dns = {
+      answer_sha256: localDnsSha256,
+      answer_count: 1,
+      answers: structuredClone(localDnsAnswers),
+      selected_ip: '127.0.0.1',
+      selected_family: 4,
+    }
+    const tls = {
+      server_name: '127.0.0.1',
+      peer_ip: '127.0.0.1',
+      peer_family: 4,
+      spki_sha256: null,
+      certificate_sha256: null,
+      valid_from: null,
+      valid_to: null,
+      protocol: null,
+      cipher: null,
+      authorized: false,
+      verification_mode: 'INSECURE_HTTP_OPT_IN',
+    }
+    await options.beforeSend({
+      requested_url: options.url,
+      url: options.url,
+      method: options.method,
+      request_headers: options.requestHeaderProfile ?? null,
+      dns,
+      tls,
+    })
+    const headers = [
+      { name: 'content-type', value: 'application/json' },
+      { name: 'x-secret-debug', value: 'retained-when-opted-in' },
+    ]
+    return {
+      schema_version: '1.0.0',
+      requested_url: options.url,
+      url: options.url,
+      method: options.method,
+      status: 200,
+      response_headers: headers,
+      response_header_summary: headerSummary(headers),
+      body: {
+        bytes: bodyPayload,
+        sha256: sha256Hex(bodyPayload),
+        size: bodyPayload.length,
+        retained_size: bodyPayload.length,
+        retained: true,
+        truncated: false,
+        digest_scope: 'complete',
+      },
+      dns,
+      tls,
+      timing: {
+        dns_ms: 1,
+        tls_handshake_ms: 0,
+        before_send_ms: 1,
+        time_to_first_byte_ms: 2,
+        total_ms: 4,
+      },
+      request_may_have_been_sent: true,
+    }
+  }
+
+  for (const action of plannedRun.actions) {
+    clock.advance(2_000)
+    const ran = await runHttpReconAction({
+      bundle: out,
+      actionId: action.action_id,
+      operatorId: 'operator-001',
+      rationale: 'local staging verification',
+      now: clock.now,
+      delayImpl: async (ms) => clock.advance(ms),
+      probeImpl,
+    })
+    assert.equal(ran.action.state, 'COMMITTED')
+  }
+  assert.equal(seenProfiles.length, 2)
+  assert.equal(seenProfiles[0].profile, 'custom-headers-v1')
+  assert.deepEqual(seenProfiles[0].names, ['x-recon-probe'])
+
+  const finalized = await finalizeHttpReconBundle({ bundle: out, now: clock.now })
+  assert.equal(finalized.run.state, 'PROBE_PLAN_COMPLETE')
+  const obs = JSON.parse(await readFile(join(out, ...finalized.run.actions[0].observation_path.split('/')), 'utf8'))
+  assert.equal(obs.body.retained, true)
+  assert.equal(typeof obs.body.retained_body_path, 'string')
+  const retainedBytes = await readFile(join(out, ...obs.body.retained_body_path.split('/')))
+  assert.deepEqual(retainedBytes, bodyPayload)
+  assert.equal((await validateHttpReconBundle({ bundle: out, now: clock.now })).valid, true)
 })

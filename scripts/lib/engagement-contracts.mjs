@@ -52,7 +52,7 @@ const TARGET_ONLY_SCOPE = /\b(?:(?:full\s+)?(?:(?:this|that)(?:\s+named)?|the\s+
 const SCOPE_CONTINUITY_NOTE = /(^|[.;]\s*)no\s+changes?\s+to\s+(?:the\s+)?scope(?=$|[.;])/giu
 const NETWORK_RESTRICTION = /\b(?:no\s+(?:network|requests?)|without\s+network)\b/iu
 const RUNTIME_RESTRICTION = /\b(?:no\s+(?:attach(?:ment)?|runtime)|without\s+runtime)\b/iu
-const SUPPORTED_CREDENTIAL_REFERENCE = /^(?:browser:[a-p]{32}|browser-session:[A-Za-z0-9][A-Za-z0-9._:/-]{2,143})$/u
+const SUPPORTED_CREDENTIAL_REFERENCE = /^(?:browser:[a-p]{32}|browser-session:[A-Za-z0-9][A-Za-z0-9._:/-]{2,143}|env:[A-Za-z_][A-Za-z0-9_]{0,127}|file:[A-Za-z0-9][A-Za-z0-9._:/-]{0,143})$/u
 
 export class EngagementContractError extends Error {
   constructor(code, message, details = [], options = {}) {

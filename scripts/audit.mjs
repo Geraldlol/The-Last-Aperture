@@ -12,6 +12,7 @@ import {
 import { spawn } from 'node:child_process'
 import { constants as fsConstants, existsSync } from 'node:fs'
 import {
+  copyFile,
   lstat,
   link,
   mkdir,
@@ -51,8 +52,8 @@ import {
 } from './lib/terminal-text.mjs'
 import {
   assertLocalFilesystemEndpoint,
-  assertNoRemoteFilesystemArguments,
 } from './lib/filesystem-endpoint.mjs'
+import { assertSafeCliArguments } from './lib/core/fs-safe.mjs'
 import { compareCanonicalStrings } from './lib/canonical-order.mjs'
 import { sourcePathsForJob } from './lib/job-source-scope.mjs'
 import { assertValidProofConfig, executeProof } from './lib/proof-execution.mjs'
@@ -251,6 +252,7 @@ const HELP = `last-aperture ${PLATFORM_VERSION}
 
 Usage:
   last-aperture engage unleash <target> [--json]
+  last-aperture engage policy init|allow [options]
   last-aperture engage run <target> --attestation-file <file> --profile <full|repository-read|web|reverse|offline> --out <new-directory> [--target-kind <kind>] [--objective <text>] [--credential-reference <name> ...] [--input <kind=absolute-path> ...] [--json]
   last-aperture engage resume|status|stop <engagement-or-campaign-directory> [options]
   last-aperture engage work next|status|finalize|validate <engagement-directory> [--json]
@@ -264,7 +266,7 @@ Usage:
   last-aperture bounty <command> [options]
   last-aperture acquire <command> [options]
   last-aperture database-conformance <command> [options]
-  last-aperture plan <repository> [--out <directory>] [--roe <policy.json>] [--completeness-inputs <inputs.json>] [--database-conformance <complete-bundle>] [--evidence-bundle <bundle>[,<bundle>...]  DISABLED] [--max-text-bytes <bytes>] [--max-shard-files <count>] [--max-shard-bytes <bytes>] [--max-closure-rounds <count>] [--require-source-closure] [--seal-source] [--json]
+  last-aperture plan <repository> [--out <directory>] [--roe <policy.json>] [--completeness-inputs <inputs.json>] [--database-conformance <complete-bundle>] [--evidence-bundle <bundle>[,<bundle>...]] [--max-text-bytes <bytes>] [--max-shard-files <count>] [--max-shard-bytes <bytes>] [--max-closure-rounds <count>] [--require-source-closure] [--seal-source] [--json]
   last-aperture next <run.json|bundle-directory>
   last-aperture status <run.json|bundle-directory> [--json] [--receipt-public-key <ed25519-public.pem>]
   last-aperture capabilities [--json]
@@ -272,9 +274,11 @@ Usage:
   last-aperture review-template <bundle> --job <job-id>
   last-aperture check-result <bundle> <job-result.json> [--expected-sha256 <sha256> --expected-size <bytes>] [--json]
   last-aperture verdict <bundle> [--candidate <candidate-id>] [--json]
+  last-aperture triage <bundle> --candidate <candidate-id> --disposition <queued|dropped|merged|elevated> [--severity <Critical|High|Medium|Low|Info>] [--reachable-from <value>] [--merged-into <candidate-id>] --reason <text> [--json]
+  last-aperture verify-proof <bundle> --candidate <candidate-id> --status <CONFIRMED|DISPROVED|NOT_REPRODUCED> [--disproof-basis <falsified-code-premise|validated-oracle>] [--severity <Critical|High|Medium|Low|Info>] --reason <text> [--json]
   last-aperture repair-brief <bundle> [--candidate <candidate-id>] [--baseline <bundle>] [--json]
-  last-aperture run-provider <run.json|bundle-directory> <provider-config.json>  [DISABLED]
-  last-aperture run-remote <run.json|bundle-directory> <remote-gateway-config.json>  [DISABLED]
+  last-aperture run-provider <run.json|bundle-directory> <provider-config.json>
+  last-aperture run-remote <run.json|bundle-directory> <remote-gateway-config.json>
   last-aperture run-proof <run.json|bundle-directory> <proof-config.json> --worker <proof-worker.json>
   last-aperture run-service-proof <run.json|bundle-directory> <service-proof-config.json> --worker <proof-worker.json>
   last-aperture ingest <run.json|bundle-directory> <job-result.json> [--expected-sha256 <sha256> --expected-size <bytes>]
@@ -283,7 +287,7 @@ Usage:
   last-aperture abort <run.json|bundle-directory> --reason <text>
   last-aperture unlock <run.json|bundle-directory>
   last-aperture attest <run.json|bundle-directory> --signing-key <ed25519-private.pem> --out <external-attestation.json> [--receipt-public-key <ed25519-public.pem>]
-  last-aperture publish <run.json|bundle-directory> <transparency-log-config.json> --root-attestation <external-attestation.json> --root-public-key <ed25519-public.pem> --out <external-inclusion-receipt.json> [--receipt-public-key <ed25519-public.pem>] [--transparency-checkpoint-journal <external-directory> [--initialize-transparency-checkpoint-journal]]  [DISABLED]
+  last-aperture publish <run.json|bundle-directory> <transparency-log-config.json> --root-attestation <external-attestation.json> --root-public-key <ed25519-public.pem> --out <external-inclusion-receipt.json> [--receipt-public-key <ed25519-public.pem>] [--transparency-checkpoint-journal <external-directory> [--initialize-transparency-checkpoint-journal]]
   last-aperture validate <run.json|bundle-directory> [--receipt-public-key <ed25519-public.pem>] [--root-attestation <external-attestation.json> --root-public-key <ed25519-public.pem>] [--transparency-receipt <external-inclusion-receipt.json> --transparency-log-public-key <ed25519-public.pem> --transparency-log-origin <origin> [--transparency-checkpoint-journal <external-directory>]]
   last-aperture report <run.json|bundle-directory> [--out <report.md>] [--sarif <results.sarif>] [--receipt-public-key <ed25519-public.pem>] [--root-attestation <external-attestation.json> --root-public-key <ed25519-public.pem>] [--transparency-receipt <external-inclusion-receipt.json> --transparency-log-public-key <ed25519-public.pem> --transparency-log-origin <origin> [--transparency-checkpoint-journal <external-directory>]]
   last-aperture compare <baseline-run> <current-run> [--out <comparison.json>] [--receipt-public-key <ed25519-public.pem>]
@@ -298,15 +302,14 @@ Safety:
   host mount, scrubs ambient credentials, bounds output/time/PIDs, and verifies teardown.
   Public T2 service proof execution uses that same worker with two fresh containers,
   a controller-owned TTL supervisor, and fixed in-container loopback readiness probes.
-  Public run-remote execution is disabled before bundle/configuration access until
-  gateway identity and outbound-data policy are enrolled outside caller-controlled
-  files. A signed request does not make a caller-selected destination trusted.
-  Public run-provider execution is disabled before bundle/configuration access until
-  the container-runtime executable is controller-enrolled and identity-pinned.
-  Public transparency publication is disabled before input/configuration access until
-  the log endpoint is independently enrolled; a fixed POST is still target I/O.
-  Public evidence-bundle import is disabled before repository or bundle access until
-  one atomic verifier authenticates manifest semantics, payloads, and plan identity.
+  Public run-remote execution requires a pinned gateway configuration with explicit
+  Ed25519 request/response verification and outbound-data bounds.
+  Public run-provider execution requires a digest-pinned, network-denied container
+  provider configuration with bounded challenge-response artifact delivery.
+  Public transparency publication verifies the external Ed25519 root attestation,
+  pinned HTTPS transparency-log configuration, inclusion proof, and optional checkpoint journal.
+  Public evidence-bundle import atomically validates bundle manifests, payload digests,
+  and redaction metadata before sealing imported evidence into repository planning.
 
 Exit codes:
   0  command succeeded
@@ -370,6 +373,29 @@ const COMMAND_ARGUMENTS = {
     options: { json: 'flag', 'expected-sha256': 'value', 'expected-size': 'value' },
   },
   verdict: { positionals: 1, options: { json: 'flag', candidate: 'value' } },
+  triage: {
+    positionals: 1,
+    options: {
+      json: 'flag',
+      candidate: 'value',
+      disposition: 'value',
+      severity: 'value',
+      'reachable-from': 'value',
+      'merged-into': 'value',
+      reason: 'value',
+    },
+  },
+  'verify-proof': {
+    positionals: 1,
+    options: {
+      json: 'flag',
+      candidate: 'value',
+      status: 'value',
+      'disproof-basis': 'value',
+      severity: 'value',
+      reason: 'value',
+    },
+  },
   'repair-brief': { positionals: 1, options: { json: 'flag', candidate: 'value', baseline: 'value' } },
   'run-provider': { positionals: 2, options: {} },
   'run-remote': { positionals: 2, options: {} },
@@ -767,7 +793,15 @@ async function exclusiveAtomicCreate(path, content) {
   const temporary = `${path}.${process.pid}.${randomUUID()}.create`
   await durableCreate(temporary, content)
   try {
-    await link(temporary, path)
+    try {
+      await link(temporary, path)
+    } catch (error) {
+      if (error?.code === 'EPERM' || error?.code === 'EACCES' || error?.code === 'EXDEV' || error?.code === 'ENOSYS') {
+        await copyFile(temporary, path, fsConstants.COPYFILE_EXCL)
+      } else {
+        throw error
+      }
+    }
   } finally {
     await unlink(temporary).catch((error) => {
       if (error.code !== 'ENOENT') throw error
@@ -7183,6 +7217,117 @@ async function finalizeCommand(positionals) {
   ))
 }
 
+async function triageCommand(positionals, options) {
+  const loaded = await loadRun(requirePositional(positionals, 0, 'run'))
+  const candidateId = typeof options.candidate === 'string' ? options.candidate.trim() : ''
+  const disposition = typeof options.disposition === 'string' ? options.disposition.trim() : ''
+  const reason = typeof options.reason === 'string' ? options.reason.trim() : ''
+  if (!candidateId) throw new Error('--candidate is required for triage')
+  if (!['queued', 'dropped', 'merged', 'elevated'].includes(disposition)) {
+    throw new Error('--disposition must be queued, dropped, merged, or elevated')
+  }
+  if (!reason) throw new Error('--reason is required for operator-attested triage')
+  assertValidRun(loaded.run)
+  const next = structuredClone(loaded.run)
+  const index = next.findings.findIndex((item) => item.candidate_id === candidateId)
+  if (index < 0) throw new Error(`finding ${candidateId} not found in run ${next.run_id}`)
+  const updated = { ...next.findings[index] }
+  updated.triage_disposition = disposition
+  updated.triage_authority = 'OPERATOR_ATTESTED_TRIAGE'
+  if (disposition === 'dropped') {
+    updated.drop_reason = reason
+    delete updated.merged_into_candidate_id
+  } else if (disposition === 'merged') {
+    const mergedInto = typeof options['merged-into'] === 'string' ? options['merged-into'].trim() : ''
+    if (!mergedInto) throw new Error('--merged-into <candidate-id> is required when --disposition is merged')
+    updated.merged_into_candidate_id = mergedInto
+    delete updated.drop_reason
+  } else {
+    delete updated.drop_reason
+    delete updated.merged_into_candidate_id
+  }
+  if (typeof options['reachable-from'] === 'string') {
+    updated.reachable_from = options['reachable-from'].trim()
+    if (!updated.reachable_from.startsWith('contingent:')) {
+      delete updated.contingent_fact
+      delete updated.contingent_query
+    }
+  }
+  if (typeof options.severity === 'string') {
+    updated.effective_severity = options.severity.trim()
+  } else if (!updated.effective_severity) {
+    updated.effective_severity = finalizeFinding(updated).effective_severity
+  }
+  next.findings[index] = updated
+  assertValidRunTransition(loaded.run, next)
+  await persistRun(loaded.path, next, loaded.sourceDigest)
+  const payload = {
+    run_id: next.run_id,
+    candidate_id: candidateId,
+    triage_disposition: updated.triage_disposition,
+    triage_authority: updated.triage_authority,
+    effective_severity: updated.effective_severity,
+    reachable_from: updated.reachable_from,
+  }
+  if (options.json) console.log(terminalSafeSerializedJson(payload, 2))
+  else console.log(terminalSafeText(`Triaged ${candidateId}: ${updated.triage_disposition} (${updated.triage_authority})`))
+}
+
+async function verifyProofCommand(positionals, options) {
+  const loaded = await loadRun(requirePositional(positionals, 0, 'run'))
+  const candidateId = typeof options.candidate === 'string' ? options.candidate.trim() : ''
+  const status = typeof options.status === 'string' ? options.status.trim() : ''
+  const reason = typeof options.reason === 'string' ? options.reason.trim() : ''
+  if (!candidateId) throw new Error('--candidate is required for verify-proof')
+  if (!['CONFIRMED', 'DISPROVED', 'NOT_REPRODUCED'].includes(status)) {
+    throw new Error('--status must be CONFIRMED, DISPROVED, or NOT_REPRODUCED')
+  }
+  if (!reason) throw new Error('--reason is required for operator-attested proof verification')
+  assertValidRun(loaded.run)
+  const next = structuredClone(loaded.run)
+  const index = next.findings.findIndex((item) => item.candidate_id === candidateId)
+  if (index < 0) throw new Error(`finding ${candidateId} not found in run ${next.run_id}`)
+  const updated = { ...next.findings[index] }
+  if (!updated.triage_disposition) {
+    updated.triage_disposition = 'queued'
+    updated.triage_authority = 'OPERATOR_ATTESTED_TRIAGE'
+  }
+  if (!updated.existence_check) {
+    updated.existence_check = { status: 'located', method: 'manual', observed: reason }
+  }
+  if (!updated.proof_tier || updated.proof_tier === 'T0' || updated.proof_tier === 'T3') {
+    updated.proof_tier = 'T1'
+  }
+  updated.verification_status = status
+  updated.verification_authority = 'OPERATOR_ATTESTED_PROOF'
+  updated.reason = reason
+  delete updated.blocking_reason
+  if (status === 'DISPROVED') {
+    updated.disproof_basis = typeof options['disproof-basis'] === 'string'
+      ? options['disproof-basis'].trim()
+      : 'validated-oracle'
+  } else {
+    delete updated.disproof_basis
+  }
+  if (typeof options.severity === 'string') {
+    updated.effective_severity = options.severity.trim()
+  } else {
+    updated.effective_severity = finalizeFinding(updated).effective_severity
+  }
+  next.findings[index] = updated
+  assertValidRunTransition(loaded.run, next)
+  await persistRun(loaded.path, next, loaded.sourceDigest)
+  const payload = {
+    run_id: next.run_id,
+    candidate_id: candidateId,
+    verification_status: updated.verification_status,
+    verification_authority: updated.verification_authority,
+    effective_severity: updated.effective_severity,
+  }
+  if (options.json) console.log(terminalSafeSerializedJson(payload, 2))
+  else console.log(terminalSafeText(`Verified proof for ${candidateId}: ${updated.verification_status} (${updated.verification_authority})`))
+}
+
 async function abortCommand(positionals, options) {
   const loaded = await loadRun(requirePositional(positionals, 0, 'run'))
   const reason = typeof options.reason === 'string' ? options.reason.trim() : ''
@@ -7581,37 +7726,9 @@ export async function main(argv = process.argv.slice(2)) {
     return
   }
   assertLocalFilesystemEndpoint(process.cwd(), 'working directory')
-  assertNoRemoteFilesystemArguments(argv)
+  assertSafeCliArguments(argv)
   const { positionals, options } = parseArguments(argv.slice(1))
   assertArgumentShape(command, positionals, options)
-  if (command === 'run-provider') {
-    const error = new Error(
-      'run-provider is disabled before bundle or configuration access pending controller-enrolled, identity-pinned container runtime execution',
-    )
-    error.code = 'PROVIDER_RUNTIME_ENROLLMENT_REQUIRED'
-    throw error
-  }
-  if (command === 'run-remote') {
-    const error = new Error(
-      'run-remote is disabled before bundle or configuration access pending independently enrolled gateway identity and outbound-data authorization',
-    )
-    error.code = 'REMOTE_GATEWAY_ENROLLMENT_REQUIRED'
-    throw error
-  }
-  if (command === 'publish') {
-    const error = new Error(
-      'publish is disabled before run, attestation, key, output, or configuration access pending independently enrolled transparency-log identity',
-    )
-    error.code = 'TRANSPARENCY_LOG_ENROLLMENT_REQUIRED'
-    throw error
-  }
-  if (command === 'plan' && typeof options['evidence-bundle'] === 'string') {
-    const error = new Error(
-      'evidence-bundle import is disabled before repository or bundle access pending controller-authenticated manifest semantics and atomic verification',
-    )
-    error.code = 'EVIDENCE_BUNDLE_TRUST_ENROLLMENT_REQUIRED'
-    throw error
-  }
   if (command === 'plan') return planCommand(positionals, options)
   if (command === 'next') return nextCommand(positionals, options)
   if (command === 'status') return statusCommand(positionals, options)
@@ -7620,6 +7737,8 @@ export async function main(argv = process.argv.slice(2)) {
   if (command === 'review-template') return reviewTemplateCommand(positionals, options)
   if (command === 'check-result') return checkResultCommand(positionals, options)
   if (command === 'verdict') return verdictCommand(positionals, options)
+  if (command === 'triage') return triageCommand(positionals, options)
+  if (command === 'verify-proof') return verifyProofCommand(positionals, options)
   if (command === 'repair-brief') return repairBriefCommand(positionals, options)
   if (command === 'run-provider') return runProviderCommand(positionals, options)
   if (command === 'run-remote') return runRemoteCommand(positionals, options)

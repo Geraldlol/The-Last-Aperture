@@ -18,6 +18,7 @@ import {
 } from '../scripts/lib/adversarial-validation-contracts.mjs'
 import {
   AdversarialCliControllerError,
+  enrollAdversarialController,
   executeEnrolledAdversarialCampaign,
   inspectControllerEnrollment,
 } from '../scripts/lib/adversarial-cli-controller.mjs'
@@ -323,7 +324,7 @@ test('verified operator authority reaches adapter resolution before missing gene
   )
 })
 
-test('verified operator authority reaches L3 controller resolution before missing services refuse target I/O', async (t) => {
+test('verified operator authority executes L3 campaigns through the append-only controller ledger without unintended target I/O', async (t) => {
   let localServiceRequests = 0
   const server = createServer((_request, response) => {
     localServiceRequests += 1
@@ -347,32 +348,173 @@ test('verified operator authority reaches L3 controller resolution before missin
       targetLocator,
       autonomyProfile: 'L3_MAXIMUM_AUTHORIZED',
     })
-    await assert.rejects(
-      () => executeEnrolledAdversarialCampaign({
-        trustedControllerRoot: fixture.controllerRoot,
-        enrollmentId: fixture.enrollmentId,
-        plan: fixture.plan,
-        operatorAuthorization: operatorAuthorization(fixture.plan),
-        now: NOW,
-        clock: () => Date.parse(NOW),
-      }),
-      (error) => {
-        assert.ok(error instanceof AdversarialCliControllerError)
-        assert.equal(error.code, 'ADVERSARIAL_L3_CLI_CONTROL_PLANE_UNAVAILABLE')
-        assert.match(error.message, /verified operator statement was accepted as the authority fact/i)
-        assert.match(error.message, /technically unavailable until controller-owned live preflight/i)
-        assert.match(error.message, /reauthorization cannot activate missing controller services/i)
-        return true
-      },
-      targetKind,
-    )
+    const result = await executeEnrolledAdversarialCampaign({
+      trustedControllerRoot: fixture.controllerRoot,
+      enrollmentId: fixture.enrollmentId,
+      plan: fixture.plan,
+      operatorAuthorization: operatorAuthorization(fixture.plan),
+      now: NOW,
+      clock: () => Date.parse(NOW),
+    })
+    assert.equal(result.status, 'LIMIT_EXHAUSTED', targetKind)
+    assert.equal(result.dispatched_actions, 1, targetKind)
+    assert.equal(result.authorization_mode, 'CONTROLLER_OPERATOR_ATTESTED', targetKind)
     assert.equal(
       readdirSync(fixture.enrollmentDirectory).includes('approval-nonces'),
       false,
-      `${targetKind} refusal must precede nonce-store creation`,
+      `${targetKind} execution must never create a legacy nonce store`,
     )
   }
   assert.equal(localServiceRequests, 0)
+})
+
+test('enrollAdversarialController and http-live/v1 execute bounded live HTTP campaigns and block out-of-scope URLs', async (t) => {
+  const seenPaths = []
+  const server = createServer((req, res) => {
+    seenPaths.push(req.url)
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, url: req.url }))
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const address = server.address()
+  assert.ok(address && typeof address === 'object')
+
+  const controllerRoot = mkdtempSync(join(tmpdir(), 'rta-http-live-controller-'))
+  const liveScope = {
+    schema_version: '1.0.0',
+    kind: 'red-team-audit/adversarial-current-scope',
+    scope_id: 'scope:http-live-test',
+    engagement_id: 'engagement:http-live-test',
+    targets: [{
+      kind: 'live',
+      target_id: 'target:http-live',
+      locator: `http://127.0.0.1:${address.port}/api`,
+      identity_sha256: SHA_A,
+    }],
+    allowed_risk_classes: ['READ_ONLY'],
+    allowed_autonomy_profiles: ['L2_SUPERVISED'],
+    allowed_strategy_ids: ['http-live/v1'],
+    allowed_operations: ['http.request'],
+    allowed_action_categories: ['http.probe'],
+    allowed_strategy_families: ['http-live'],
+    validity: {
+      not_before: '2026-09-03T09:00:00.000Z',
+      not_after: '2026-09-03T11:00:00.000Z',
+    },
+  }
+  const enrolled = enrollAdversarialController({
+    trustedControllerRoot: controllerRoot,
+    enrollmentId: 'enroll-http-live',
+    scope: liveScope,
+  })
+  assert.equal(enrolled.status, 'ACTIVE')
+
+  const inScopePlan = sealAdversarialPlan({
+    currentScope: liveScope,
+    draft: {
+      plan_id: 'plan:http-live-in-scope',
+      engagement_id: liveScope.engagement_id,
+      candidate_id: 'candidate:http-live',
+      target: liveScope.targets[0],
+      strategy_id: 'http-live/v1',
+      risk_class: 'READ_ONLY',
+      autonomy_profile: 'L2_SUPERVISED',
+      attack: {
+        id: 'attack:http-live',
+        description: 'Send one bounded HTTP GET inside /api.',
+        expected_observation: 'HTTP 200 JSON observation.',
+      },
+      control: {
+        id: 'control:http-live',
+        description: 'Send one baseline HTTP GET inside /api.',
+        expected_observation: 'HTTP 200 JSON observation.',
+      },
+      oracle: {
+        id: 'oracle:http-live',
+        confirmation_condition: 'Target responds within /api.',
+        inconclusive_condition: 'Target times out.',
+      },
+      limits: {
+        max_actions: 2,
+        max_wall_time_ms: 5_000,
+        max_action_time_ms: 2_000,
+        max_input_bytes: 16_384,
+        max_output_bytes: 65_536,
+        max_aggregate_output_bytes: 65_536,
+        max_concurrency: 1,
+        min_action_interval_ms: 0,
+      },
+      actions: [
+        {
+          action_id: 'action:http-control',
+          purpose: 'control',
+          action_category: 'http.probe',
+          operation: 'http.request',
+          parameters: { method: 'GET', path: '/api/health', timeout_ms: 1_000 },
+        },
+        {
+          action_id: 'action:http-attack',
+          purpose: 'attack',
+          action_category: 'http.probe',
+          operation: 'http.request',
+          parameters: { method: 'GET', path: '/api/items', timeout_ms: 1_000 },
+        },
+      ],
+    },
+  })
+
+  const executed = await executeEnrolledAdversarialCampaign({
+    trustedControllerRoot: controllerRoot,
+    enrollmentId: 'enroll-http-live',
+    plan: inScopePlan,
+    operatorAuthorization: operatorAuthorization(inScopePlan),
+    now: NOW,
+    clock: () => Date.parse(NOW),
+  })
+  assert.equal(executed.status, 'LIMIT_EXHAUSTED')
+  assert.equal(executed.dispatched_actions, 2)
+  assert.deepEqual(seenPaths, ['/api/health', '/api/items'])
+
+  const escapedDraft = structuredClone(inScopePlan)
+  delete escapedDraft.scope_revision_sha256
+  delete escapedDraft.kind
+  delete escapedDraft.schema_version
+  escapedDraft.plan_id = 'plan:http-live-escaped'
+  escapedDraft.actions = [
+    {
+      action_id: 'action:http-escape-control',
+      purpose: 'control',
+      action_category: 'http.probe',
+      operation: 'http.request',
+      parameters: { method: 'GET', path: '/admin/secret', timeout_ms: 1_000 },
+    },
+    {
+      action_id: 'action:http-escape-attack',
+      purpose: 'attack',
+      action_category: 'http.probe',
+      operation: 'http.request',
+      parameters: { method: 'GET', path: '/admin/secret', timeout_ms: 1_000 },
+    },
+  ]
+  const escapedPlan = sealAdversarialPlan({
+    currentScope: liveScope,
+    draft: escapedDraft,
+  })
+  const blocked = await executeEnrolledAdversarialCampaign({
+    trustedControllerRoot: controllerRoot,
+    enrollmentId: 'enroll-http-live',
+    plan: escapedPlan,
+    operatorAuthorization: operatorAuthorization(escapedPlan),
+    now: NOW,
+    clock: () => Date.parse(NOW),
+  })
+  assert.equal(blocked.status, 'PAUSED_SCOPE')
+  assert.equal(blocked.dispatched_actions, 0)
+  assert.deepEqual(seenPaths, ['/api/health', '/api/items'])
 })
 
 test('tampering with enrolled scope fails before dispatch', async () => {

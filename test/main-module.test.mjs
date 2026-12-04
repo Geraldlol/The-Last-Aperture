@@ -29,11 +29,19 @@ test('main-module detection resolves a linked installation path', (t) => {
   const entrypoint = join(physicalDirectory, 'entry.mjs')
   mkdirSync(physicalDirectory)
   writeFileSync(entrypoint, '')
-  symlinkSync(
-    physicalDirectory,
-    linkedDirectory,
-    process.platform === 'win32' ? 'junction' : 'dir',
-  )
+  try {
+    symlinkSync(
+      physicalDirectory,
+      linkedDirectory,
+      process.platform === 'win32' ? 'junction' : 'dir',
+    )
+  } catch (error) {
+    if (error?.code === 'EPERM' || error?.code === 'EACCES') {
+      t.skip('creating a directory link is unavailable in this environment')
+      return
+    }
+    throw error
+  }
 
   assert.equal(
     isMainModule(pathToFileURL(entrypoint).href, join(linkedDirectory, 'entry.mjs')),

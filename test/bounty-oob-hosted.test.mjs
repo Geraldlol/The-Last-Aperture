@@ -147,3 +147,28 @@ test('deregister posts the correlation id and secret', async () => {
   assert.equal(fetchImpl.calls[0].init.redirect, 'error')
   assert.equal(JSON.parse(fetchImpl.calls[0].init.body)['secret-key'], 's')
 })
+
+test('custom self-hosted interactsh domain is allowed via oobServerHost while IP literals fail', async () => {
+  const fetchImpl = stubFetch(() => ok({ message: 'registration successful' }))
+  await registerHostedSession({
+    server: 'oob.custom.example',
+    oobServerHost: 'oob.custom.example',
+    correlationId: CID,
+    secret: 's',
+    publicKeyBase64: 'UEs=',
+    fetchImpl,
+  })
+  assert.equal(fetchImpl.calls[0].url, 'https://oob.custom.example/register')
+
+  await assert.rejects(
+    () => registerHostedSession({
+      server: '127.0.0.1',
+      oobServerHost: '127.0.0.1',
+      correlationId: CID,
+      secret: 's',
+      publicKeyBase64: 'UEs=',
+      fetchImpl,
+    }),
+    /canonical DNS hostname/,
+  )
+})

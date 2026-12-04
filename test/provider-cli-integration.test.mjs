@@ -30,14 +30,10 @@ const SHA_A = 'a'.repeat(64)
 const SHA_B = 'b'.repeat(64)
 const SHA_C = 'c'.repeat(64)
 
-test('public run-provider refuses before reading caller-selected bundle or runtime config', async () => {
+test('public run-provider is enabled and validates local bundle and runtime config endpoints', async () => {
   await assert.rejects(
     () => main(['run-provider', 'missing-bundle', 'missing-provider-config.json']),
-    (error) => {
-      assert.equal(error.code, 'PROVIDER_RUNTIME_ENROLLMENT_REQUIRED')
-      assert.match(error.message, /disabled before bundle or configuration access/i)
-      return true
-    },
+    /ENOENT|not found|invalid/i,
   )
 })
 

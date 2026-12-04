@@ -1,3 +1,4 @@
+import { decodeHttpBody } from './core/http-decompress.mjs'
 import { importWebSessionEvidence } from './reverse-web-har.mjs'
 
 const MAX_XML_BYTES = 64 * 1024 * 1024
@@ -259,6 +260,94 @@ function contentType(headers) {
   return headers.filter(({ name }) => name.toLowerCase() === 'content-type').at(-1)?.value
 }
 
+function headerListValue(headers, headerName) {
+  const values = headers
+    .filter(({ name }) => name.toLowerCase() === headerName)
+    .map(({ value }) => value.trim())
+    .filter(Boolean)
+  return values.length === 0 ? '' : values.join(', ')
+}
+
+function hasChunkedTransferEncoding(headers) {
+  const transfer = headerListValue(headers, 'transfer-encoding')
+  if (!transfer) return false
+  return transfer
+    .split(',')
+    .map((token) => token.trim().toLowerCase())
+    .includes('chunked')
+}
+
+function decodeChunkedPayload(bytes, label) {
+  const chunks = []
+  let totalBytes = 0
+  let offset = 0
+  while (offset < bytes.length) {
+    const lf = bytes.indexOf(0x0a, offset)
+    if (lf < 0) return null
+    const lineEnd = lf > offset && bytes[lf - 1] === 0x0d ? lf - 1 : lf
+    const lineStep = lf + 1
+    const rawLine = bytes.subarray(offset, lineEnd).toString('latin1')
+    const semi = rawLine.indexOf(';')
+    const sizeHex = (semi >= 0 ? rawLine.slice(0, semi) : rawLine).trim()
+    if (!/^[0-9a-fA-F]{1,8}$/u.test(sizeHex)) return null
+    const chunkSize = Number.parseInt(sizeHex, 16)
+    if (!Number.isSafeInteger(chunkSize) || chunkSize < 0) return null
+    if (totalBytes + chunkSize > MAX_HTTP_MESSAGE_BYTES) {
+      fail(`${label} chunked HTTP body exceeds its byte limit`)
+    }
+    offset = lineStep
+    if (chunkSize === 0) {
+      while (offset < bytes.length) {
+        const trailerLf = bytes.indexOf(0x0a, offset)
+        if (trailerLf < 0) return null
+        const trailerEnd = trailerLf > offset && bytes[trailerLf - 1] === 0x0d
+          ? trailerLf - 1
+          : trailerLf
+        const trailerLen = trailerEnd - offset
+        offset = trailerLf + 1
+        if (trailerLen === 0) {
+          return offset === bytes.length ? Buffer.concat(chunks, totalBytes) : null
+        }
+      }
+      return null
+    }
+    if (offset + chunkSize > bytes.length) return null
+    chunks.push(bytes.subarray(offset, offset + chunkSize))
+    totalBytes += chunkSize
+    offset += chunkSize
+    if (offset < bytes.length && bytes[offset] === 0x0d) offset += 1
+    if (offset >= bytes.length || bytes[offset] !== 0x0a) return null
+    offset += 1
+  }
+  return null
+}
+
+function decodeMessageBody(message, label) {
+  let payload = message.body
+  if (payload.length > 0 && hasChunkedTransferEncoding(message.headers)) {
+    const unchunked = decodeChunkedPayload(payload, label)
+    if (unchunked !== null) payload = unchunked
+  }
+  const encodingHeader = headerListValue(message.headers, 'content-encoding')
+  if (payload.length === 0 || !encodingHeader) {
+    return { bytes: payload, text: utf8Body(payload) }
+  }
+  try {
+    const decoded = decodeHttpBody(payload, encodingHeader, {
+      maxOutputBytes: MAX_HTTP_MESSAGE_BYTES,
+    })
+    return { bytes: decoded, text: utf8Body(decoded) }
+  } catch (error) {
+    if (
+      error?.code === 'HTTP_BODY_LIMIT_EXCEEDED'
+      || error?.code === 'HTTP_CONTENT_ENCODING_TOO_DEEP'
+    ) {
+      fail(`${label} ${error.message}`)
+    }
+    return { bytes: payload, text: null }
+  }
+}
+
 function utf8Body(bytes) {
   try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes) } catch { return null }
 }
@@ -296,17 +385,17 @@ function parseRequest(bytes, declaredUrl) {
   }
   const hosts = message.headers.filter(({ name }) => name.toLowerCase() === 'host')
   if (hosts.length > 1 || (hosts.length === 1 && !hostMatchesUrl(hosts[0].value, url))) fail('Burp request Host header does not match the item URL')
-  const rawBody = utf8Body(message.body)
+  const decodedBody = decodeMessageBody(message, 'Burp request')
   return {
     method,
     url: url.href,
     headers: message.headers,
     cookies: [],
-    ...(message.body.length === 0 ? {} : {
+    ...(decodedBody.bytes.length === 0 && message.body.length === 0 ? {} : {
       postData: {
         mimeType: contentType(message.headers),
-        size: message.body.length,
-        ...(rawBody === null ? {} : { text: rawBody }),
+        size: decodedBody.bytes.length,
+        ...(decodedBody.text === null ? {} : { text: decodedBody.text }),
       },
     }),
   }
@@ -317,15 +406,15 @@ function parseResponse(bytes) {
   const match = message.startLine.match(/^HTTP\/[0-9]+(?:\.[0-9]+)? ([1-9][0-9]{2})(?: .*)?$/u)
   if (!match) fail('Burp response HTTP start line is malformed')
   const status = Number(match[1])
-  const rawBody = utf8Body(message.body)
+  const decodedBody = decodeMessageBody(message, 'Burp response')
   return {
     status,
     headers: message.headers,
     cookies: [],
     content: {
       mimeType: contentType(message.headers),
-      size: message.body.length,
-      ...(rawBody === null ? {} : { text: rawBody }),
+      size: decodedBody.bytes.length,
+      ...(decodedBody.text === null ? {} : { text: decodedBody.text }),
     },
   }
 }

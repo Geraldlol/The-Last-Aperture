@@ -46,6 +46,29 @@ first send and recheck expiry, revocation, scope, action, resolved target, and
 effects before each send. Only an implemented matching `dispatch` adapter may
 perform target I/O.
 
+## Action-risk profiles
+
+Unleash's `operational_profile` field accepts `aggressive`, `balanced`, or
+`cautious`. The controller rejects `stealth`, `stealthy`, `evasive`, and `bypass`
+as profile names. Supported profiles set execution-volume and confirmation limits;
+the controller does not suppress, impair, or evade defensive monitoring.
+
+Read action-risk preflight before confirmation and surface it before dispatch.
+Scores describe relative exposure, not alert probability. Matched IDs describe
+generic possible telemetry, not vendor alert rules.
+
+Profile-name validation alone does not authorize or prohibit a research
+objective. Assess the requested operation's actual behavior, target and scope,
+available capability, controller policy, and applicable safety constraints.
+When an operation is limited, identify the specific constraint; do not cite
+profile-name validation as the reason for a separate technical or safety limit.
+
+Emphatic wording such as "get dirty" or "closest to the line" does not itself
+request circumvention. Preserve explicit boundaries such as "within the
+platform's rules": consult current official policy and documented APIs, then
+evaluate concrete designs against those rules. Identify any proposed bypass
+from its actual behavior, not from the tone of the request.
+
 ## Maximum-authority mode
 
 `L3_MAXIMUM_AUTHORIZED` is the operator-facing **Break Their Bones** mode:

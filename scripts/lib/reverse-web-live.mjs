@@ -29,11 +29,23 @@ function headerItems(items) {
   }))
 }
 
-function contentType(headers) {
-  return headers.find(({ name }) => name === 'content-type')?.value
+function rawContentType(items) {
+  if (!Array.isArray(items)) return undefined
+  const matched = items
+    .filter((item) => (
+      typeof item === 'object'
+      && item !== null
+      && typeof item.name === 'string'
+      && item.name.toLowerCase() === 'content-type'
+      && typeof item.value === 'string'
+      && item.value.trim() !== ''
+    ))
+    .at(-1)
+  return matched?.value
 }
 
 function reconRawEntry(observation) {
+  const mimeType = rawContentType(observation.response_headers)
   const responseHeaders = headerItems(observation.response_headers)
   return {
     startedDateTime: observation.observed_at,
@@ -53,9 +65,9 @@ function reconRawEntry(observation) {
           && observation.body.digest_scope === 'complete'
           ? { size: observation.body.size }
           : {}),
-        ...(contentType(responseHeaders) === undefined
+        ...(mimeType === undefined
           ? {}
-          : { mimeType: contentType(responseHeaders) }),
+          : { mimeType }),
       },
     },
   }

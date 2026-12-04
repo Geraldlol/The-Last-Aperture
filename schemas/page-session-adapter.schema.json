@@ -25,43 +25,80 @@
       "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]+$"
     },
     "source": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["type", "area", "key", "extraction"],
-      "properties": {
-        "type": { "const": "WEB_STORAGE" },
-        "area": { "enum": ["LOCAL", "SESSION"] },
-        "key": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 256,
-          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
-        },
-        "extraction": {
-          "oneOf": [
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["mode"],
-              "properties": { "mode": { "const": "RAW" } }
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "area", "key", "extraction"],
+          "properties": {
+            "type": { "const": "WEB_STORAGE" },
+            "area": { "enum": ["LOCAL", "SESSION"] },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
             },
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["mode", "pointer"],
-              "properties": {
-                "mode": { "const": "JSON_POINTER" },
-                "pointer": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 1024,
-                  "pattern": "^(?:/(?:[^~/\\u0000-\\u001f\\u007f]|~[01])*)+$"
-                }
-              }
-            }
+            "extraction": { "$ref": "#/$defs/extraction" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "extraction"],
+          "properties": {
+            "type": { "const": "COOKIE" },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"
+            },
+            "extraction": { "$ref": "#/$defs/extraction" }
+          },
+          "oneOf": [
+            { "required": ["key"], "not": { "required": ["name"] } },
+            { "required": ["name"], "not": { "required": ["key"] } }
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "extraction"],
+          "properties": {
+            "type": { "const": "DOM_META" },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+            },
+            "attribute": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z][A-Za-z0-9_:-]*$"
+            },
+            "extraction": { "$ref": "#/$defs/extraction" }
+          },
+          "oneOf": [
+            { "required": ["key"], "not": { "required": ["name"] } },
+            { "required": ["name"], "not": { "required": ["key"] } }
           ]
         }
-      }
+      ]
     },
     "carrier": {
       "type": "object",
@@ -136,6 +173,30 @@
     }
   },
   "$defs": {
+    "extraction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": { "mode": { "const": "RAW" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "pointer"],
+          "properties": {
+            "mode": { "const": "JSON_POINTER" },
+            "pointer": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "pattern": "^(?:/(?:[^~/\\u0000-\\u001f\\u007f]|~[01])*)+$"
+            }
+          }
+        }
+      ]
+    },
     "timestamp": {
       "type": "string",
       "minLength": 24,

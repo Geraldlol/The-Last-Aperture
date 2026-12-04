@@ -1,10 +1,12 @@
 import { createHash, X509Certificate } from 'node:crypto'
 import { lookup as nodeDnsLookup } from 'node:dns'
+import { request as nodeHttpRequest } from 'node:http'
 import { request as nodeHttpsRequest } from 'node:https'
 import { BlockList, isIP } from 'node:net'
 import { performance } from 'node:perf_hooks'
 import { checkServerIdentity } from 'node:tls'
 import { PLATFORM_SERIES } from './version.mjs'
+import { decodeHttpBody, parseContentEncodings } from './core/http-decompress.mjs'
 import {
   resolveHttpReconRequestHeaders,
 } from './http-recon-request-headers.mjs'
@@ -221,7 +223,11 @@ function normalizePin(value) {
   return normalizeSha256(value, 'tlsSpkiSha256')
 }
 
-function parseRequestUrl(value) {
+function parseRequestUrl(value, {
+  allowPrivateTargets = false,
+  allowInsecureHttp = false,
+  allowQuery = false,
+} = {}) {
   if (
     typeof value !== 'string'
     || value === ''
@@ -238,7 +244,7 @@ function parseRequestUrl(value) {
       cause,
     })
   }
-  if (url.protocol !== 'https:') {
+  if (url.protocol !== 'https:' && !(allowInsecureHttp && url.protocol === 'http:')) {
     throw createError(
       'HTTP_RECON_HTTPS_REQUIRED',
       'HTTP reconnaissance permits HTTPS URLs only',
@@ -256,7 +262,7 @@ function parseRequestUrl(value) {
       'HTTP reconnaissance URLs must not contain fragments',
     )
   }
-  if (url.search !== '') {
+  if (!allowQuery && url.search !== '') {
     throw createError(
       'HTTP_RECON_URL_QUERY_DENIED',
       'HTTP reconnaissance URLs must not contain query parameters',
@@ -271,7 +277,7 @@ function parseRequestUrl(value) {
   const hostname = url.hostname.startsWith('[') && url.hostname.endsWith(']')
     ? url.hostname.slice(1, -1)
     : url.hostname
-  if (isIP(hostname) !== 0) {
+  if (!allowPrivateTargets && isIP(hostname) !== 0) {
     throw createError(
       'HTTP_RECON_LITERAL_IP_DENIED',
       'HTTP reconnaissance rejects literal IP targets',
@@ -327,11 +333,13 @@ export function resolveHttpReconDns(hostname, {
   lookup = nodeDnsLookup,
   signal,
   timedOut = () => false,
+  allowPrivateTargets = false,
 } = {}) {
+  const literalFamily = typeof hostname === 'string' ? isIP(hostname) : 0
   if (
     typeof hostname !== 'string'
     || hostname === ''
-    || isIP(hostname) !== 0
+    || (!allowPrivateTargets && literalFamily !== 0)
   ) {
     throw invalid('DNS hostname must be a non-literal hostname')
   }
@@ -339,6 +347,21 @@ export function resolveHttpReconDns(hostname, {
     throw invalid('dependencies.dnsLookup must be a function')
   }
   assertAbortSignal(signal)
+  if (allowPrivateTargets && literalFamily !== 0) {
+    if (signal?.aborted) {
+      return Promise.reject(abortError(timedOut()))
+    }
+    const answer = { address: hostname, family: literalFamily }
+    return Promise.resolve({
+      selected: answer,
+      answers: [{ ...answer }],
+      answer_count: 1,
+      answer_sha256: sha256(Buffer.from(JSON.stringify({
+        hostname,
+        answers: [answer],
+      }), 'utf8')),
+    })
+  }
   return new Promise((resolve, reject) => {
     let settled = false
     let abortListenerBindingAttempted = false
@@ -408,7 +431,7 @@ export function resolveHttpReconDns(hostname, {
             typeof address !== 'string'
             || ![4, 6].includes(family)
             || isIP(address) !== family
-            || !isPublicHttpReconAddress(address)
+            || (!allowPrivateTargets && !isPublicHttpReconAddress(address))
           ) {
             finish(reject, createError(
               'HTTP_RECON_DNS_SCOPE_DENIED',
@@ -561,7 +584,7 @@ function boundedUtf8(value, maxBytes) {
   }
 }
 
-function projectResponseHeaders(response) {
+function projectResponseHeaders(response, { retainBody = false } = {}) {
   const headers = []
   const redacted = new Set()
   let omitted = 0
@@ -573,17 +596,17 @@ function projectResponseHeaders(response) {
       omitted += 1
       continue
     }
-    if (!SAFE_RESPONSE_HEADERS.has(name) && !REDACTED_RESPONSE_HEADERS.has(name)) {
+    if (!retainBody && !SAFE_RESPONSE_HEADERS.has(name) && !REDACTED_RESPONSE_HEADERS.has(name)) {
       omitted += 1
       continue
     }
     let value
-    if (REDACTED_RESPONSE_HEADERS.has(name)) {
+    if (!retainBody && REDACTED_RESPONSE_HEADERS.has(name)) {
       value = '[REDACTED]'
       if (redacted.has(name)) continue
       redacted.add(name)
     } else {
-      const bounded = boundedUtf8(rawValue, 1024)
+      const bounded = boundedUtf8(String(rawValue ?? '').replace(/[\r\n\0]/g, ' '), retainBody ? 4096 : 1024)
       value = bounded.value
       truncated ||= bounded.truncated
     }
@@ -621,16 +644,20 @@ function normalizeDependencies(dependencies) {
   assertPlainObject(dependencies, 'dependencies')
   assertOnlyKeys(
     dependencies,
-    new Set(['dnsLookup', 'httpsRequest', 'clock']),
+    new Set(['dnsLookup', 'httpsRequest', 'httpRequest', 'clock']),
     'dependencies',
   )
   const lookup = dependencies.dnsLookup ?? nodeDnsLookup
   const request = dependencies.httpsRequest ?? nodeHttpsRequest
+  const plainRequest = dependencies.httpRequest ?? nodeHttpRequest
   if (typeof lookup !== 'function') {
     throw invalid('dependencies.dnsLookup must be a function')
   }
   if (typeof request !== 'function') {
     throw invalid('dependencies.httpsRequest must be a function')
+  }
+  if (typeof plainRequest !== 'function') {
+    throw invalid('dependencies.httpRequest must be a function')
   }
   const suppliedClock = dependencies.clock
   if (
@@ -664,7 +691,7 @@ function normalizeDependencies(dependencies) {
   const clearTimer = customClearTimer === undefined
     ? globalThis.clearTimeout.bind(globalThis)
     : customClearTimer.bind(suppliedClock)
-  return { lookup, request, now, setTimer, clearTimer }
+  return { lookup, request, plainRequest, now, setTimer, clearTimer }
 }
 
 function readClock(now) {
@@ -730,11 +757,23 @@ function validateOptions(options, mode) {
     'signal',
     'beforeSend',
     'requestHeaderProfile',
+    'allowPrivateTargets',
+    'allowInsecureHttp',
+    'allowQuery',
+    'retainBody',
     'dependencies',
   ])
   if (mode === 'proof') allowed.add('maxProofBodyBytes')
   assertOnlyKeys(options, allowed, 'HTTP reconnaissance options')
-  const { url, hostname } = parseRequestUrl(options.url)
+  const allowPrivateTargets = options.allowPrivateTargets === true
+  const allowInsecureHttp = options.allowInsecureHttp === true
+  const allowQuery = options.allowQuery === true
+  const retainBody = options.retainBody === true
+  const { url, hostname } = parseRequestUrl(options.url, {
+    allowPrivateTargets,
+    allowInsecureHttp,
+    allowQuery,
+  })
   if (!SAFE_METHODS.has(options.method)) {
     throw createError(
       'HTTP_RECON_METHOD_DENIED',
@@ -745,13 +784,14 @@ function validateOptions(options, mode) {
     ? undefined
     : normalizePin(options.tlsSpkiSha256)
   const tlsVerificationMode = options.tlsVerificationMode
-  if (!['PKIX_HOSTNAME', 'PKIX_HOSTNAME_AND_SPKI_PIN'].includes(
-    tlsVerificationMode,
-  )) {
+  const validTlsModes = allowInsecureHttp && url.protocol === 'http:'
+    ? ['INSECURE_HTTP_OPT_IN']
+    : ['PKIX_HOSTNAME', 'PKIX_HOSTNAME_AND_SPKI_PIN']
+  if (!validTlsModes.includes(tlsVerificationMode)) {
     throw invalid('tlsVerificationMode must explicitly select a supported TLS policy')
   }
   if (
-    (tlsVerificationMode === 'PKIX_HOSTNAME' && tlsSpkiSha256 !== undefined)
+    ((tlsVerificationMode === 'PKIX_HOSTNAME' || tlsVerificationMode === 'INSECURE_HTTP_OPT_IN') && tlsSpkiSha256 !== undefined)
     || (
       tlsVerificationMode === 'PKIX_HOSTNAME_AND_SPKI_PIN'
       && tlsSpkiSha256 === undefined
@@ -827,6 +867,10 @@ function validateOptions(options, mode) {
     beforeSend: options.beforeSend,
     requestHeaders,
     requestHeaderProfile,
+    allowPrivateTargets,
+    allowInsecureHttp,
+    allowQuery,
+    retainBody,
     dependencies: normalizeDependencies(options.dependencies),
   }
 }
@@ -842,11 +886,13 @@ async function runHttps(options, mode) {
   const requestOptions = validateOptions(options, mode)
   const {
     lookup,
-    request: makeRequest,
+    request: makeHttpsRequest,
+    plainRequest: makeHttpRequest,
     now,
     setTimer,
     clearTimer,
   } = requestOptions.dependencies
+  const isPlainHttp = requestOptions.url.protocol === 'http:'
   const startedAt = readClock(now)
   const controller = new AbortController()
   let timedOut = false
@@ -875,6 +921,7 @@ async function runHttps(options, mode) {
       lookup,
       signal: controller.signal,
       timedOut: () => timedOut,
+      allowPrivateTargets: requestOptions.allowPrivateTargets,
     })
     const dnsFinishedAt = readClock(now)
     if (controller.signal.aborted) {
@@ -890,15 +937,25 @@ async function runHttps(options, mode) {
       )
     }
 
-    let tlsVerified
+    let tlsVerified = isPlainHttp
+      ? {
+          spki_sha256: null,
+          certificate_sha256: null,
+          valid_from: null,
+          valid_to: null,
+          verification_mode: 'INSECURE_HTTP_OPT_IN',
+        }
+      : undefined
     let tlsVerifiedAt
-    const verifyIdentity = createHttpReconIdentity(
-      requestOptions.tlsSpkiSha256,
-      (metadata) => {
-        tlsVerified = metadata
-        tlsVerifiedAt = readClock(now)
-      },
-    )
+    const verifyIdentity = isPlainHttp
+      ? null
+      : createHttpReconIdentity(
+          requestOptions.tlsSpkiSha256,
+          (metadata) => {
+            tlsVerified = metadata
+            tlsVerifiedAt = readClock(now)
+          },
+        )
     const checkIdentity = (hostname, certificate) => {
       if (hostname !== requestOptions.hostname) {
         return createError(
@@ -996,6 +1053,50 @@ async function runHttps(options, mode) {
         request_may_have_been_sent: requestMayHaveBeenSent,
       })
 
+      const onPlainConnect = async () => {
+        if (settled || controller.signal.aborted) return
+        try {
+          beforeSendStartedAt = readClock(now)
+          await requestOptions.beforeSend?.({
+            requested_url: requestOptions.requestedUrl,
+            url: requestOptions.url.href,
+            method: requestOptions.method,
+            request_headers: requestOptions.requestHeaderProfile ?? null,
+            dns: {
+              answer_sha256: dns.answer_sha256,
+              answer_count: dns.answer_count,
+              answers: dns.answers.map((answer) => ({ ...answer })),
+              selected_ip: dns.selected.address,
+              selected_family: dns.selected.family,
+            },
+            tls: tlsMetadata(
+              socket,
+              tlsVerified,
+              requestOptions.hostname,
+              dns.selected,
+            ),
+          })
+          beforeSendFinishedAt = readClock(now)
+        } catch (cause) {
+          const error = createError(
+            'HTTP_RECON_BEFORE_SEND_REJECTED',
+            'HTTP reconnaissance was not sent because beforeSend rejected',
+            { cause },
+          )
+          finishReject(error)
+          safeDestroy(request, error)
+          return
+        }
+        if (settled || controller.signal.aborted) return
+        sendAt = readClock(now)
+        requestMayHaveBeenSent = true
+        try {
+          request.end()
+        } catch (error) {
+          finishReject(error)
+        }
+      }
+
       const onSecureConnect = async () => {
         if (settled || controller.signal.aborted) return
         if (
@@ -1083,22 +1184,35 @@ async function runHttps(options, mode) {
           safeDestroy(request, error)
           return
         }
-        const headerProjection = projectResponseHeaders(response)
+        const headerProjection = projectResponseHeaders(response, {
+          retainBody: requestOptions.retainBody,
+        })
         const contentEncodings = exactHeaderValues(response, 'content-encoding')
-        if (
-          contentEncodings.length > 1
-          || contentEncodings.some((value) => value !== 'identity')
-        ) {
+        const combinedContentEncoding = contentEncodings.join(', ')
+        let parsedEncodings = []
+        try {
+          parsedEncodings = parseContentEncodings(combinedContentEncoding)
+          for (const enc of parsedEncodings) {
+            if (!['gzip', 'x-gzip', 'deflate', 'br', 'zstd'].includes(enc)) {
+              const unsupported = new Error(`unsupported content-encoding: ${enc}`)
+              unsupported.code = 'HTTP_CONTENT_ENCODING_UNSUPPORTED'
+              throw unsupported
+            }
+          }
+        } catch (cause) {
           const error = createError(
             'HTTP_RECON_CONTENT_ENCODING_DENIED',
-            'HTTP reconnaissance rejects transformed response bodies',
-            { requestMayHaveBeenSent },
+            'HTTP reconnaissance rejects unsupported response content encodings',
+            { cause, requestMayHaveBeenSent },
           )
           finishReject(error)
           safeDestroy(response, error)
           safeDestroy(request, error)
           return
         }
+        const isCompressed = parsedEncodings.length > 0
+        const compressedChunks = []
+        let compressedBytes = 0
         const stopCondition = statusCondition(status)
         if (stopCondition !== null) {
           responseFinishedAt = readClock(now)
@@ -1121,18 +1235,39 @@ async function runHttps(options, mode) {
           return
         }
 
+        const shouldRetainBody = mode === 'proof' || requestOptions.retainBody === true
+        const maxRetainBytes = mode === 'proof'
+          ? requestOptions.maxProofBodyBytes
+          : requestOptions.maxResponseBytes
+
         response.on('data', (chunkValue) => {
           if (settled) return
           const chunk = Buffer.from(chunkValue)
+          if (isCompressed) {
+            compressedBytes += chunk.length
+            if (compressedBytes > HTTP_RECON_LIMITS.max_response_bytes) {
+              const error = createError(
+                'HTTP_RECON_RESPONSE_TOO_LARGE',
+                'compressed HTTP reconnaissance response exceeded the bounded wire byte limit',
+                { requestMayHaveBeenSent },
+              )
+              finishReject(error)
+              safeDestroy(response, error)
+              safeDestroy(request, error)
+              return
+            }
+            compressedChunks.push(chunk)
+            return
+          }
           const remaining = requestOptions.maxResponseBytes - capturedSize
           const accepted = chunk.subarray(0, Math.max(0, remaining))
           if (accepted.length > 0) {
             bodyHash.update(accepted)
             capturedSize += accepted.length
-            if (mode === 'proof' && retainedSize < requestOptions.maxProofBodyBytes) {
+            if (shouldRetainBody && retainedSize < maxRetainBytes) {
               const retain = accepted.subarray(
                 0,
-                requestOptions.maxProofBodyBytes - retainedSize,
+                maxRetainBytes - retainedSize,
               )
               if (retain.length > 0) {
                 retainedChunks.push(Buffer.from(retain))
@@ -1143,7 +1278,7 @@ async function runHttps(options, mode) {
           if (accepted.length !== chunk.length) {
             responseTruncated = true
             responseFinishedAt = readClock(now)
-            const retainedBody = mode === 'proof'
+            const retainedBody = shouldRetainBody
               ? Buffer.concat(retainedChunks, retainedSize)
               : null
             const result = resultFor({
@@ -1181,10 +1316,45 @@ async function runHttps(options, mode) {
             return
           }
           responseFinishedAt = readClock(now)
-          const retainedBody = mode === 'proof'
+          if (isCompressed) {
+            const rawCompressed = Buffer.concat(compressedChunks, compressedBytes)
+            let decoded
+            try {
+              decoded = decodeHttpBody(rawCompressed, combinedContentEncoding, {
+                maxOutputBytes: requestOptions.maxResponseBytes,
+              })
+            } catch (cause) {
+              finishReject(createError(
+                cause?.code === 'HTTP_CONTENT_ENCODING_UNSUPPORTED'
+                  ? 'HTTP_RECON_CONTENT_ENCODING_DENIED'
+                  : (cause?.code === 'HTTP_BODY_LIMIT_EXCEEDED'
+                      ? 'HTTP_RECON_RESPONSE_TOO_LARGE'
+                      : 'HTTP_RECON_CONTENT_DECODE_FAILED'),
+                cause?.message || 'compressed HTTP reconnaissance response could not be decoded',
+                { cause, requestMayHaveBeenSent },
+              ))
+              return
+            }
+            capturedSize = decoded.length
+            bodyHash.update(decoded)
+            const retainedBody = shouldRetainBody
+              ? Buffer.from(decoded.subarray(0, maxRetainBytes))
+              : null
+            const retentionTruncated = shouldRetainBody && retainedBody.length < capturedSize
+            finishResolve(resultFor({
+              status,
+              headerProjection,
+              digest: bodyHash.digest('hex'),
+              bodyBytes: retainedBody,
+              bodyTruncated: retentionTruncated,
+              digestScope: 'complete',
+            }))
+            return
+          }
+          const retainedBody = shouldRetainBody
             ? Buffer.concat(retainedChunks, retainedSize)
             : null
-          const retentionTruncated = mode === 'proof'
+          const retentionTruncated = shouldRetainBody
             && retainedSize < capturedSize
           finishResolve(resultFor({
             status,
@@ -1199,32 +1369,58 @@ async function runHttps(options, mode) {
 
       controller.signal.addEventListener('abort', onAbort, { once: true })
       try {
-        request = makeRequest(requestOptions.url, {
-          method: requestOptions.method,
-          agent: false,
-          headers: {
-            ...FIXED_REQUEST_HEADERS,
-            ...requestOptions.requestHeaders,
-            host: requestOptions.url.host,
-          },
-          checkServerIdentity: checkIdentity,
-          lookup: pinnedLookup(requestOptions.hostname, dns.selected),
-          family: dns.selected.family,
-          autoSelectFamily: false,
-          servername: requestOptions.hostname,
-          rejectUnauthorized: true,
-          minVersion: 'TLSv1.2',
-          ALPNProtocols: ['http/1.1'],
-          insecureHTTPParser: false,
-          maxHeaderSize: HTTP_RECON_LIMITS.max_response_header_bytes,
-          timeout: requestOptions.timeoutMs,
-        })
+        request = isPlainHttp
+          ? makeHttpRequest(requestOptions.url, {
+              method: requestOptions.method,
+              agent: false,
+              headers: {
+                ...FIXED_REQUEST_HEADERS,
+                ...requestOptions.requestHeaders,
+                host: requestOptions.url.host,
+              },
+              lookup: pinnedLookup(requestOptions.hostname, dns.selected),
+              family: dns.selected.family,
+              autoSelectFamily: false,
+              insecureHTTPParser: false,
+              maxHeaderSize: HTTP_RECON_LIMITS.max_response_header_bytes,
+              timeout: requestOptions.timeoutMs,
+            })
+          : makeHttpsRequest(requestOptions.url, {
+              method: requestOptions.method,
+              agent: false,
+              headers: {
+                ...FIXED_REQUEST_HEADERS,
+                ...requestOptions.requestHeaders,
+                host: requestOptions.url.host,
+              },
+              checkServerIdentity: checkIdentity,
+              lookup: pinnedLookup(requestOptions.hostname, dns.selected),
+              family: dns.selected.family,
+              autoSelectFamily: false,
+              servername: requestOptions.hostname,
+              rejectUnauthorized: true,
+              minVersion: 'TLSv1.2',
+              ALPNProtocols: ['http/1.1'],
+              insecureHTTPParser: false,
+              maxHeaderSize: HTTP_RECON_LIMITS.max_response_header_bytes,
+              timeout: requestOptions.timeoutMs,
+            })
       } catch (error) {
         finishReject(error)
         return
       }
       request.once('socket', (connectedSocket) => {
         socket = connectedSocket
+        if (isPlainHttp) {
+          if (socket?.connecting === false) {
+            queueMicrotask(() => { void onPlainConnect() })
+          } else {
+            socket?.once?.('connect', () => {
+              void onPlainConnect()
+            })
+          }
+          return
+        }
         socket?.once?.('secureConnect', () => {
           void onSecureConnect()
         })

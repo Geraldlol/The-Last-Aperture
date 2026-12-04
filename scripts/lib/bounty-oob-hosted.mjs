@@ -1,3 +1,4 @@
+import { isIP } from 'node:net'
 import { buildRegisterBody, decryptInteraction, unwrapAesKey } from './bounty-oob-crypto.mjs'
 
 export const HOSTED_SERVERS = Object.freeze([
@@ -11,11 +12,47 @@ export const HOSTED_SERVERS = Object.freeze([
 
 const HOSTED_SERVER_SET = new Set(HOSTED_SERVERS)
 
-export function assertHostedServerAllowed(server) {
-  if (typeof server !== 'string' || !HOSTED_SERVER_SET.has(server)) {
-    throw new Error('hosted OOB server is not in the fixed hosted OOB server allowlist')
+export function normalizeCanonicalOobDomain(rawHost) {
+  if (typeof rawHost !== 'string' || rawHost.length === 0 || rawHost.length > 253) {
+    throw new Error('custom OOB server host must be a canonical DNS hostname')
+  }
+  const server = rawHost.toLowerCase()
+  const labels = server.split('.')
+  let parsed
+  try {
+    parsed = new URL(`http://${server}/`)
+  } catch {
+    throw new Error('custom OOB server host must be a canonical DNS hostname')
+  }
+  if (
+    server !== rawHost.trim().toLowerCase()
+    || isIP(server) !== 0
+    || labels.length < 2
+    || labels.some((label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+    || server === 'localhost'
+    || server.endsWith('.localhost')
+    || server.endsWith('.local')
+    || parsed.username !== ''
+    || parsed.password !== ''
+    || parsed.port !== ''
+    || parsed.hostname !== server
+    || parsed.host !== server
+  ) {
+    throw new Error('custom OOB server host must be a canonical DNS hostname')
   }
   return server
+}
+
+export function assertHostedServerAllowed(server, { oobServerHost = null } = {}) {
+  if (typeof server !== 'string' || server.length === 0) {
+    throw new Error('hosted OOB server is not in the fixed hosted OOB server allowlist')
+  }
+  if (HOSTED_SERVER_SET.has(server)) return server
+  if (oobServerHost !== null && oobServerHost !== undefined) {
+    const customAllowed = normalizeCanonicalOobDomain(oobServerHost)
+    if (server.toLowerCase() === customAllowed) return customAllowed
+  }
+  throw new Error('hosted OOB server is not in the fixed hosted OOB server allowlist')
 }
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' }
@@ -28,12 +65,13 @@ async function requireOk(response, what) {
 
 export async function registerHostedSession({
   server,
+  oobServerHost = null,
   correlationId,
   secret,
   publicKeyBase64,
   fetchImpl = fetch,
 }) {
-  const allowedServer = assertHostedServerAllowed(server)
+  const allowedServer = assertHostedServerAllowed(server, { oobServerHost })
   const response = await fetchImpl(`https://${allowedServer}/register`, {
     method: 'POST',
     headers: JSON_HEADERS,
@@ -45,12 +83,13 @@ export async function registerHostedSession({
 
 export async function pollHostedSession({
   server,
+  oobServerHost = null,
   correlationId,
   secret,
   privateKey,
   fetchImpl = fetch,
 }) {
-  const allowedServer = assertHostedServerAllowed(server)
+  const allowedServer = assertHostedServerAllowed(server, { oobServerHost })
   const response = await fetchImpl(
     `https://${allowedServer}/poll?id=${encodeURIComponent(correlationId)}&secret=${encodeURIComponent(secret)}`,
     { redirect: 'error' },
@@ -67,11 +106,12 @@ export async function pollHostedSession({
 
 export async function deregisterHostedSession({
   server,
+  oobServerHost = null,
   correlationId,
   secret,
   fetchImpl = fetch,
 }) {
-  const allowedServer = assertHostedServerAllowed(server)
+  const allowedServer = assertHostedServerAllowed(server, { oobServerHost })
   const response = await fetchImpl(`https://${allowedServer}/deregister`, {
     method: 'POST',
     headers: JSON_HEADERS,

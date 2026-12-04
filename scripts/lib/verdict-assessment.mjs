@@ -56,11 +56,21 @@ export function buildVerdictAssessment(run, { candidateId } = {}) {
       unmet_requirements: missing,
     }
   })
+  const authenticatedAuthorities = [...new Set(
+    selected
+      .filter((finding) => hasAuthenticatedVerification(finding))
+      .map((finding) => finding.verification_authority),
+  )].sort(compareCanonicalStrings)
+  const semanticVerifier = authenticatedAuthorities.length === 0
+    ? 'NOT_AVAILABLE'
+    : authenticatedAuthorities.length === 1
+      ? authenticatedAuthorities[0]
+      : 'AUTHENTICATED_MIXED'
   return {
     schema_version: '1.0.0',
     kind: 'red-team-audit/verdict-assessment',
     run_id: run.run_id,
-    semantic_verifier: 'NOT_AVAILABLE',
+    semantic_verifier: semanticVerifier,
     findings_total: selected.length,
     findings: records,
     omitted_findings: Math.max(0, selected.length - records.length),

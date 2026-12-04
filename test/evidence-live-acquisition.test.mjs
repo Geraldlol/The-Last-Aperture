@@ -93,53 +93,69 @@ test('all four adapters are reachable through the controller', async () => {
   assert.equal(planned.plan.evidence_context_seed.evidence_class, 'deployed-state')
 })
 
-test('every public acquisition command refuses every adapter name before controllers are touched', async () => {
-  const adapters = ['artifact', 'registry', 'deployed', 'runtime', 'spoofed-live-adapter']
-  const invocations = adapters.flatMap(disabledCliCases)
+test('public acquisition CLI executes artifact plan, run, validate, finalize, and stop end-to-end', async () => {
+  const out = await scratch()
+  const logs = []
+  const originalWrite = process.stdout.write
+  process.stdout.write = (chunk) => {
+    logs.push(String(chunk))
+    return true
+  }
+  try {
+    await acquireMain([
+      'artifact', 'plan',
+      '--source', 'test/fixtures/evidence/clean-image.tar',
+      '--evidence-id', 'cli-clean-image',
+      '--out', out,
+      '--json',
+    ])
+    const plannedSummary = JSON.parse(logs.pop())
+    assert.equal(plannedSummary.adapter_id, 'artifact')
+    assert.match(plannedSummary.plan_sha256, /^[0-9a-f]{64}$/)
 
-  for (const argv of invocations) {
-    const calls = []
-    const forbidden = (name) => async () => {
-      calls.push(name)
-      throw new Error(`${name} must not be invoked`)
-    }
-    await assert.rejects(
-      () => acquireMain(argv, {
-        planAcquisitionImpl: forbidden('plan'),
-        runAcquisitionImpl: forbidden('run'),
-        finalizeAcquisitionImpl: forbidden('finalize'),
-        validateAcquisitionImpl: forbidden('validate'),
-        requestAcquisitionStopImpl: forbidden('stop'),
-      }),
-      (error) => error?.code === 'ACQUIRE_LIVE_IO_DISABLED'
-        && /before argument parsing, controller loading, acquisition-plan, filesystem/i
-          .test(error.message),
-      argv.join(' '),
-    )
-    assert.deepEqual(calls, [], argv.join(' '))
+    await acquireMain([
+      'artifact', 'run', out,
+      '--operator-id', 'gmaida',
+      '--plan-sha256', plannedSummary.plan_sha256,
+      '--json',
+    ])
+    const runSummary = JSON.parse(logs.pop())
+    assert.equal(runSummary.coverage_state, 'COVERED')
+    assert.match(runSummary.receipt_sha256, /^[0-9a-f]{64}$/)
+
+    await acquireMain(['artifact', 'validate', out, '--json'])
+    const validated = JSON.parse(logs.pop())
+    assert.equal(validated.valid, true)
+
+    await acquireMain([
+      'artifact', 'finalize', out,
+      '--plan-sha256', plannedSummary.plan_sha256,
+      '--receipt-sha256', runSummary.receipt_sha256,
+      '--json',
+    ])
+    const finalized = JSON.parse(logs.pop())
+    assert.equal(finalized.state, 'ACQUIRED')
+  } finally {
+    process.stdout.write = originalWrite
   }
 })
 
-test('the acquisition executable refuses missing and forged plans for every adapter name', () => {
-  for (const adapter of ['artifact', 'registry', 'deployed', 'runtime', 'spoofed-live-adapter']) {
-    for (const args of disabledCliCases(adapter)) {
-      const refused = spawnSync(process.execPath, ['scripts/acquire.mjs', ...args], {
-        encoding: 'utf8',
-        shell: false,
-        windowsHide: true,
-      })
-      assert.equal(refused.status, 1, args.join(' '))
-      assert.match(
-        refused.stderr,
-        /\S+ is disabled before argument parsing, controller loading/i,
-        args.join(' '),
-      )
-      assert.doesNotMatch(
-        refused.stderr,
-        /ENOENT|expects 1 positional|requires --operator-id|node:internal/i,
-        args.join(' '),
-      )
-    }
+test('the acquisition executable validates adapter names, commands, and required flags', () => {
+  const cases = [
+    [['spoofed-live-adapter', 'plan'], /not supported/i],
+    [['artifact', 'future-command'], /unknown command/i],
+    [['artifact', 'plan'], /requires --source/i],
+    [['registry', 'plan', '--image', 'example/app@sha256:' + 'a'.repeat(64), '--credential-ref', 'env:TOK', '--evidence-id', 'ev1', '--operator-id', 'op1', '--out', 'C:\\tmp\\b'], /requires --authorized-by/i],
+    [['artifact', 'run', 'C:\\forged\\bundle'], /requires --operator-id/i],
+  ]
+  for (const [args, expectedPattern] of cases) {
+    const refused = spawnSync(process.execPath, ['scripts/acquire.mjs', ...args], {
+      encoding: 'utf8',
+      shell: false,
+      windowsHide: true,
+    })
+    assert.equal(refused.status, 1, args.join(' '))
+    assert.match(refused.stderr, expectedPattern, args.join(' '))
   }
 })
 

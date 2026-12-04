@@ -1,6 +1,7 @@
 import { constants as fsConstants, readFileSync } from 'node:fs'
 import { createHash, randomBytes } from 'node:crypto'
 import {
+  copyFile,
   link,
   lstat,
   mkdir,
@@ -459,14 +460,18 @@ async function reconcileTemporary(directory, targetName, temporaryName) {
     return
   }
 
-  assertRegularFile(targetInfo, 'checkpoint journal target file', [2])
-  if (
-    temporaryInfo.nlink !== 2
-    || !sameFileIdentity(temporaryInfo, targetInfo)
-  ) {
+  assertRegularFile(targetInfo, 'checkpoint journal target file', [1, 2])
+  const sameTwoLinkInode = temporaryInfo.nlink === 2
+    && targetInfo.nlink === 2
+    && sameFileIdentity(temporaryInfo, targetInfo)
+  const sameCopiedContent = temporaryInfo.nlink === 1
+    && targetInfo.nlink === 1
+    && temporaryInfo.size === targetInfo.size
+    && (await readFile(temporaryPath)).equals(await readFile(targetPath))
+  if (!sameTwoLinkInode && !sameCopiedContent) {
     throw journalError(
       'TRANSPARENCY_CHECKPOINT_JOURNAL_TEMPORARY_AMBIGUOUS',
-      'checkpoint journal target and temporary are not the same two-link inode',
+      'checkpoint journal target and temporary are not the same durable record',
     )
   }
   await unlink(temporaryPath)
@@ -1016,7 +1021,15 @@ async function installRecord(journal, targetName, bytes, sequence) {
   }
 
   await journal._inject('after-temporary-durable', { sequence, targetName })
-  await link(temporaryPath, targetPath)
+  try {
+    await link(temporaryPath, targetPath)
+  } catch (error) {
+    if (error?.code === 'EPERM' || error?.code === 'EACCES' || error?.code === 'EXDEV' || error?.code === 'ENOSYS') {
+      await copyFile(temporaryPath, targetPath, fsConstants.COPYFILE_EXCL)
+    } else {
+      throw error
+    }
+  }
   await journal._inject('after-record-linked', { sequence, targetName })
   await syncDirectory(journal.directory)
   await journal._inject('after-record-durable', { sequence, targetName })

@@ -27,9 +27,20 @@ test('release declarations distinguish integration, lifecycle, semantics, and un
   assert.equal(byId.get('browser-execution').status, 'AVAILABLE_NARROW')
   assert.deepEqual(byId.get('browser-execution').commands, ['last-aperture http-authed campaign-attested'])
   assert.match(byId.get('browser-execution').limitation, /selected tab.*does not automate navigation or login/i)
-  for (const id of ['database-stack-execution', 'multi-runtime-execution', 'deployed-evidence-acquisition', 'generic-live']) {
+  for (const id of ['database-stack-execution', 'generic-live']) {
     assert.equal(byId.get(id).status, 'UNAVAILABLE')
     assert.deepEqual(byId.get(id).commands, [])
+  }
+  for (const id of [
+    'multi-runtime-execution',
+    'deployed-evidence-acquisition',
+    'evidence-bundle-import',
+    'remote-provider-and-publication',
+    'bounty-live-work',
+    'bounty-proxy-capture',
+  ]) {
+    assert.equal(byId.get(id).status, 'AVAILABLE_NARROW')
+    assert.ok(byId.get(id).commands.length > 0, `${id} must declare public commands`)
   }
   assert.match(byId.get('https-recon').limitation, /not a comprehensive website assessment/)
   assert.match(renderCapabilities(), /Static checks do not inspect a Docker daemon/)
@@ -53,7 +64,9 @@ test('filename-only environment assessment names mixed runtime gaps without clai
   assert.equal(assessment.deployment_evidence, 'NOT_ASSESSED')
   assert.equal(assessment.detected_profiles.length, 9)
   for (const item of assessment.detected_profiles) {
-    const expected = ['node-npm', 'browser'].includes(item.profile_id) ? 'AVAILABLE_NARROW' : 'UNAVAILABLE'
+    const expected = ['database-stack', 'deployment-configuration'].includes(item.profile_id)
+      ? 'UNAVAILABLE'
+      : 'AVAILABLE_NARROW'
     assert.equal(item.execution_support, expected)
   }
   assert.match(assessment.limitations.join(' '), /Source configuration does not establish deployed state/)

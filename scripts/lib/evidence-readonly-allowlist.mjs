@@ -13,8 +13,9 @@ const NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/
 const KIND = /^[a-z][a-z0-9.-]{0,62}$/
 const ALIAS = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$/
 const ABSOLUTE_PATH = /^\/[A-Za-z0-9._/-]{0,1023}$/
-const SELECT_ONLY = /^SELECT\s+[A-Za-z0-9_ ,.()*]+\s+FROM\s+[A-Za-z0-9_]+(?:\s+[A-Za-z0-9_ ,.'=<>!()%-]+)?$/i
+const SELECT_ONLY = /^SELECT\s+[A-Za-z0-9_ ,.()*]+\s+FROM\s+[A-Za-z0-9_]+(?:\s+[A-Za-z0-9_ ,.'=<>!()%+:-]+)?$/i
 const STATEFUL_SOQL = /\b(?:FOR\s+(?:UPDATE|VIEW|REFERENCE)|UPDATE\s+(?:TRACKING|VIEWSTAT))\b/i
+const DISALLOWED_SOQL_MUTATION = /\b(?:INSERT|UPDATE|DELETE|UPSERT|MERGE|UNDELETE)\b/i
 
 function checked(value, pattern, label) {
   const text = String(value ?? '')
@@ -25,9 +26,14 @@ function checked(value, pattern, label) {
 }
 
 function checkedReadOnlySoql(value) {
+  const raw = String(value ?? '')
+  if (/--|\/\*|\*\/|;/.test(raw)) {
+    throw new Error(`invalid SOQL query; comments and statement separators are not permitted: ${JSON.stringify(value)}`)
+  }
   const soql = checked(value, SELECT_ONLY, 'SOQL query; only a single SELECT is permitted')
-  if (STATEFUL_SOQL.test(soql)) {
-    throw new Error('invalid SOQL query: stateful SELECT clauses are not read-only')
+  const unquoted = soql.replace(/'[^']*'/g, "''")
+  if (STATEFUL_SOQL.test(unquoted) || DISALLOWED_SOQL_MUTATION.test(unquoted)) {
+    throw new Error('invalid SOQL query: stateful or mutating clauses are not read-only')
   }
   return soql
 }
@@ -53,11 +59,15 @@ export const READ_ONLY_OPERATIONS = Object.freeze(new Map([
     cli: 'kubectl',
     verb: 'get',
     objects: 64,
-    argv: ({ kind, namespace }) => [
-      'get', checked(kind, KIND, 'kind'),
-      '-n', checked(namespace, NAME, 'namespace'),
-      '-o', 'json',
-    ],
+    argv: ({ kind, namespace } = {}) => (
+      namespace === undefined || namespace === null || namespace === ''
+        ? ['get', checked(kind, KIND, 'kind'), '-o', 'json']
+        : [
+            'get', checked(kind, KIND, 'kind'),
+            '-n', checked(namespace, NAME, 'namespace'),
+            '-o', 'json',
+          ]
+    ),
   }],
   ['k8s.resource', {
     cli: 'kubectl',

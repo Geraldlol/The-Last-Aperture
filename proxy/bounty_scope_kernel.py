@@ -122,7 +122,8 @@ def canonicalize_candidate(raw_url):
             port = _DEFAULT_PORTS[parts.scheme]
         if not isinstance(port, int) or port < 1 or port > 65535:
             return _refuse("port-not-valid")
-        path = _remove_dot_segments(unquote(parts.path) or "/")
+        raw_path = (parts.path or "/").replace("\\", "/")
+        path = _remove_dot_segments(unquote(raw_path) or "/")
         return {
             "ok": True,
             "target": {
@@ -135,6 +136,77 @@ def canonicalize_candidate(raw_url):
         }
     except Exception:  # noqa: BLE001 - any failure must fail closed
         return _refuse("candidate-canonicalization-failed")
+
+
+def _is_private_ipv4_octets(octets: list[int] | tuple[int, int, int, int]) -> bool:
+    if len(octets) != 4 or any(octet < 0 or octet > 255 for octet in octets):
+        return True
+    dotted = f"{octets[0]}.{octets[1]}.{octets[2]}.{octets[3]}"
+    if dotted in _METADATA_HOSTS:
+        return True
+    first, second = octets[0], octets[1]
+    if first in (0, 10, 127):
+        return True
+    if first == 172 and 16 <= second <= 31:
+        return True
+    if first == 192 and second == 168:
+        return True
+    if first == 169 and second == 254:
+        return True
+    if first == 100 and 64 <= second <= 127:
+        return True
+    return False
+
+
+def _is_private_ip(host: str, host_kind: str) -> bool:
+    if host_kind == "ipv6":
+        if (
+            host in {"::1", "::"}
+            or host.startswith("fe80:")
+            or host.startswith("fc")
+            or host.startswith("fd")
+        ):
+            return True
+        try:
+            packed = ipaddress.IPv6Address(host).packed
+        except ValueError:
+            return True
+        words = [
+            (packed[index] << 8) | packed[index + 1]
+            for index in range(0, 16, 2)
+        ]
+        w0, w1, w2, w3, w4, w5, w6, w7 = words
+        first_six_zero = w0 == 0 and w1 == 0 and w2 == 0 and w3 == 0 and w4 == 0 and w5 == 0
+        if first_six_zero and w6 == 0 and w7 in (0, 1):
+            return True
+        if (w0 & 0xFFC0) == 0xFE80:
+            return True
+        if (w0 & 0xFE00) == 0xFC00:
+            return True
+        if w0 == 0x0064 and w1 == 0xFF9B and w2 == 0x0001:
+            return True
+        embedded_ipv4 = (packed[12], packed[13], packed[14], packed[15])
+        # IPv4-mapped ::ffff:0:0/96
+        if w0 == 0 and w1 == 0 and w2 == 0 and w3 == 0 and w4 == 0 and w5 == 0xFFFF:
+            return _is_private_ipv4_octets(embedded_ipv4)
+        # IPv4-compatible ::/96
+        if first_six_zero:
+            return _is_private_ipv4_octets(embedded_ipv4)
+        # SIIT IPv4-translated ::ffff:0:0:0/96
+        if w0 == 0 and w1 == 0 and w2 == 0 and w3 == 0 and w4 == 0xFFFF and w5 == 0:
+            return _is_private_ipv4_octets(embedded_ipv4)
+        # RFC 6052 Well-Known NAT64 64:ff9b::/96
+        if w0 == 0x0064 and w1 == 0xFF9B and w2 == 0 and w3 == 0 and w4 == 0 and w5 == 0:
+            return _is_private_ipv4_octets(embedded_ipv4)
+        # 6to4 2002::/16
+        if w0 == 0x2002:
+            return _is_private_ipv4_octets((packed[2], packed[3], packed[4], packed[5]))
+        return False
+
+    if not _IPV4_RE.match(host):
+        return True
+    octets = [int(part) for part in host.split(".")]
+    return _is_private_ipv4_octets(octets)
 
 
 def _is_private_target(target) -> bool:
@@ -151,32 +223,7 @@ def _is_private_target(target) -> bool:
         return True
     if target["hostKind"] == "domain":
         return host == "localhost"
-
-    if target["hostKind"] == "ipv6":
-        return (
-            host in {"::1", "::"}
-            or host.startswith("fe80:")
-            or host.startswith("fc")
-            or host.startswith("fd")
-        )
-
-    if not _IPV4_RE.match(host):
-        return True
-    octets = [int(part) for part in host.split(".")]
-    if any(octet > 255 for octet in octets):
-        return True
-    first, second = octets[0], octets[1]
-    if first in (0, 10, 127):
-        return True
-    if first == 172 and 16 <= second <= 31:
-        return True
-    if first == 192 and second == 168:
-        return True
-    if first == 169 and second == 254:
-        return True
-    if first == 100 and 64 <= second <= 127:
-        return True
-    return False
+    return _is_private_ip(host, target["hostKind"])
 
 
 def _host_matches(rule, target) -> bool:
@@ -185,7 +232,16 @@ def _host_matches(rule, target) -> bool:
     if not isinstance(rule_host, str):
         raise TypeError("rule host must be a string")
     if kind == "ip":
-        return target["hostKind"] != "domain" and target["host"] == rule_host
+        if target["hostKind"] == "domain":
+            return False
+        if target["host"] == rule_host:
+            return True
+        if target["hostKind"] == "ipv6":
+            try:
+                return ipaddress.IPv6Address(target["host"]).packed == ipaddress.IPv6Address(rule_host).packed
+            except ValueError:
+                return False
+        return False
     if target["hostKind"] != "domain":
         return False
     if kind == "exact":

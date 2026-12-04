@@ -114,11 +114,13 @@ test('adversarial CLI help exposes offline planning and controller-enrolled exec
   assert.match(result.stdout, /adversarial plan validate/)
   assert.match(result.stdout, /adversarial plan inspect/)
   assert.match(result.stdout, /adversarial scope validate/)
+  assert.match(result.stdout, /adversarial enroll/)
   assert.match(result.stdout, /adversarial enrollment status/)
   assert.match(result.stdout, /adversarial execute/)
   assert.match(result.stdout, /adversarial go <target>/)
   assert.match(result.stdout, /operator-attested target-and-go/i)
   assert.match(result.stdout, /controller-owned enrollment/i)
+  assert.match(result.stdout, /--controller-root/)
   assert.match(result.stdout, /compose other available browser, process, network, Burp, Ghidra/i)
   assert.match(result.stdout, /absence of one.*CLI adapter is not another authorization decision/is)
   assert.doesNotMatch(
@@ -226,14 +228,13 @@ test('offline plan sealing writes canonical exclusive output that validates and 
   assert.doesNotMatch(overwrite.stderr, /at file:|node:internal|\.mjs:\d+/)
 })
 
-test('execute rejects caller-supplied trust and transport overrides at argument parsing', () => {
+test('execute rejects caller-supplied trust and transport overrides while supporting --controller-root and enroll', async () => {
   for (const forbidden of [
     '--approval',
     '--authority',
     '--nonce-store',
     '--revocations',
     '--adapter-module',
-    '--controller-root',
   ]) {
     const result = run([
       'execute',
@@ -247,6 +248,59 @@ test('execute rejects caller-supplied trust and transport overrides at argument 
     assert.match(result.stderr, /unknown option/i)
     assert.doesNotMatch(result.stderr, /at file:|node:internal|\.mjs:\d+/)
   }
+
+  const root = mkdtempSync(join(tmpdir(), 'rta-adversarial-cli-enroll-'))
+  const controllerRoot = join(root, 'controller-root')
+  const currentScope = scope()
+  currentScope.validity = {
+    not_before: '2026-01-01T00:00:00.000Z',
+    not_after: '2027-12-31T00:00:00.000Z',
+  }
+  const scopePath = join(root, 'scope.json')
+  const draftPath = join(root, 'draft.json')
+  const planPath = join(root, 'plan.json')
+  writeFileSync(scopePath, JSON.stringify(currentScope, null, 2), 'utf8')
+  writeFileSync(draftPath, JSON.stringify(draft(), null, 2), 'utf8')
+
+  const enrolled = run([
+    'enroll',
+    'cli-enrolled-001',
+    '--scope',
+    scopePath,
+    '--controller-root',
+    controllerRoot,
+    '--json',
+  ])
+  assert.equal(enrolled.status, 0, enrolled.stderr)
+  assert.equal(JSON.parse(enrolled.stdout).enrollment_id, 'cli-enrolled-001')
+
+  const sealed = run(['plan', 'seal', draftPath, '--scope', scopePath, '--out', planPath, '--json'])
+  assert.equal(sealed.status, 0, sealed.stderr)
+
+  const chunks = []
+  const origWrite = process.stdout.write
+  process.stdout.write = (chunk) => {
+    chunks.push(String(chunk))
+    return true
+  }
+  try {
+    const code = await adversarialMain([
+      'execute',
+      planPath,
+      '--enrollment',
+      'cli-enrolled-001',
+      '--json',
+    ], {
+      env: { LAST_APERTURE_ADVERSARIAL_ROOT: controllerRoot },
+    })
+    assert.equal(code, 0)
+  } finally {
+    process.stdout.write = origWrite
+  }
+  const execPayload = JSON.parse(chunks.join(''))
+  assert.equal(execPayload.status, 'LIMIT_EXHAUSTED')
+  assert.equal(execPayload.dispatched_actions, 1)
+  assert.equal(execPayload.operator_authorization_receipt.status, 'OPERATOR_ASSERTED_AUTHORIZED')
 })
 
 test('execute rejects malformed UTF-8 that would alias a canonical replacement character', () => {

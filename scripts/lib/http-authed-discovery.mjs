@@ -1,11 +1,13 @@
 import { Buffer } from 'node:buffer'
 import { TextDecoder } from 'node:util'
+import { decodeHttpBody } from './core/http-decompress.mjs'
 
 const HTTP_TOKEN = /^[!#$%&'*+.^_`|~0-9A-Z-]{1,64}$/
 const TEST_CATEGORY = /^[a-z][a-z0-9_]{2,63}$/
 const QUERY_NAME = /^[A-Za-z][A-Za-z0-9_.~-]{0,63}$/
 const PATH_PARAMETER_NAME = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/
 const SYNTHETIC_VALUE = /^SYNTHETIC_[A-Z0-9_-]{4,128}$/
+const SAFE_QUERY_VALUE = /^[A-Za-z0-9._~:@!$&'()*+,;=-]{1,256}$/
 const AMBIGUOUS_PATH_ENCODING = /(?:\\|%(?:25)*(?:2e|2f|5c))/i
 const MAX_HEADER_VALUE_BYTES = 64 * 1024
 const MAX_RESPONSE_BYTES = 1024 * 1024
@@ -111,6 +113,7 @@ function pathMatchesPrefix(pathname, prefix) {
 
 function validatePolicy(policy) {
   assertOnlyKeys(policy, new Set([
+    'allow_query_values',
     'candidate_methods',
     'enabled',
     'max_candidates',
@@ -123,6 +126,13 @@ function validatePolicy(policy) {
     'synthetic_query_values',
     'test_category',
   ]), 'http-authed discovery policy')
+
+  if (policy.allow_query_values !== undefined && typeof policy.allow_query_values !== 'boolean') {
+    throw discoveryError(
+      'HTTP_AUTHED_DISCOVERY_POLICY_INVALID',
+      'discovery policy allow_query_values must be boolean when supplied',
+    )
+  }
 
   if (typeof policy.enabled !== 'boolean') {
     throw discoveryError(
@@ -203,8 +213,13 @@ function validatePolicy(policy) {
     new Set(Object.keys(policy.synthetic_query_values ?? {})),
     'synthetic query value map',
   )
+  const allowQueryValues = policy.allow_query_values === true
   for (const [name, value] of Object.entries(policy.synthetic_query_values)) {
-    if (!QUERY_NAME.test(name) || typeof value !== 'string' || !SYNTHETIC_VALUE.test(value)) {
+    const validValue = typeof value === 'string' && (
+      SYNTHETIC_VALUE.test(value)
+      || (allowQueryValues && SAFE_QUERY_VALUE.test(value))
+    )
+    if (!QUERY_NAME.test(name) || !validValue) {
       throw discoveryError(
         'HTTP_AUTHED_DISCOVERY_POLICY_INVALID',
         'synthetic query substitutions must use safe names and explicit SYNTHETIC_ values',
@@ -376,11 +391,16 @@ function normalizeReference(policy, reference, baseUrl) {
 
   const query = [...parsed.searchParams.entries()]
   parsed.search = ''
-  for (const [name] of query) {
-    if (!Object.hasOwn(policy.synthetic_query_values, name)) {
-      return { accepted: false, code: 'UNKNOWN_QUERY_PARAMETER' }
+  for (const [name, rawVal] of query) {
+    if (Object.hasOwn(policy.synthetic_query_values, name)) {
+      parsed.searchParams.append(name, policy.synthetic_query_values[name])
+      continue
     }
-    parsed.searchParams.append(name, policy.synthetic_query_values[name])
+    if (policy.allow_query_values === true && QUERY_NAME.test(name) && SAFE_QUERY_VALUE.test(rawVal)) {
+      parsed.searchParams.append(name, rawVal)
+      continue
+    }
+    return { accepted: false, code: 'UNKNOWN_QUERY_PARAMETER' }
   }
   parsed.hash = ''
   return { accepted: true, url: parsed.href }
@@ -752,8 +772,6 @@ export function discoverHttpAuthedCandidates({
 
       if (bodyBytes > policy.max_response_bytes) {
         reject('BODY_LIMIT_EXCEEDED')
-      } else if (encodings.some((encoding) => encoding !== 'identity')) {
-        reject('CONTENT_ENCODING_UNSUPPORTED')
       } else if (contentTypes.length !== 1) {
         reject('CONTENT_TYPE_UNSUPPORTED')
       } else {
@@ -765,14 +783,32 @@ export function discoverHttpAuthedCandidates({
         if (!parseHtml && !parseJson && !parseXml) {
           reject('CONTENT_TYPE_UNSUPPORTED')
         } else {
-          const body = Buffer.concat(bodyChunks, bodyBytes)
+          const rawBody = Buffer.concat(bodyChunks, bodyBytes)
+          let decodedBody = null
           let text = null
           try {
-            text = new TextDecoder('utf-8', { fatal: true }).decode(body)
-          } catch {
-            reject('BODY_UTF8_INVALID')
+            decodedBody = decodeHttpBody(rawBody, encodings.join(', '), {
+              maxOutputBytes: policy.max_response_bytes,
+            })
+            try {
+              text = new TextDecoder('utf-8', { fatal: true }).decode(decodedBody)
+            } catch {
+              reject('BODY_UTF8_INVALID')
+            }
+          } catch (decodeError) {
+            if (decodeError?.code === 'HTTP_BODY_LIMIT_EXCEEDED') {
+              reject('BODY_LIMIT_EXCEEDED')
+            } else if (
+              decodeError?.code === 'HTTP_CONTENT_ENCODING_UNSUPPORTED'
+              || decodeError?.code === 'HTTP_CONTENT_ENCODING_TOO_DEEP'
+            ) {
+              reject('CONTENT_ENCODING_UNSUPPORTED')
+            } else {
+              reject('CONTENT_DECODE_FAILED')
+            }
           } finally {
-            body.fill(0)
+            rawBody.fill(0)
+            decodedBody?.fill?.(0)
           }
           if (text !== null && parseHtml) {
             const html = extractHtmlDiscovery(text)

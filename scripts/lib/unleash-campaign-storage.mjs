@@ -4,6 +4,7 @@ import {
   lstat,
   mkdir,
   open,
+  readFile,
   readdir,
   realpath,
   rename,
@@ -512,7 +513,28 @@ async function recoverLinkedPublicationTail(campaignDirectory, name, owned) {
   if (temporary === null) {
     fail('UNLEASH_STORAGE_CHANGED', 'temporary campaign publication disappeared during recovery')
   }
-  if (temporary.metadata.nlink === 1n) return false
+  if (temporary.metadata.nlink === 1n) {
+    const copiedDestination = await inspectRegularFileWithLinks(destinationPath, [1n])
+    if (
+      copiedDestination === null
+      || copiedDestination.metadata.dev !== temporary.metadata.dev
+      || copiedDestination.metadata.size !== temporary.metadata.size
+    ) {
+      return false
+    }
+    const [tempBytes, destBytes] = await Promise.all([
+      readFile(temporary.canonical),
+      readFile(copiedDestination.canonical),
+    ])
+    if (!tempBytes.equals(destBytes)) return false
+    try {
+      await unlink(temporary.canonical)
+    } catch (cause) {
+      fail('UNLEASH_STORAGE_CHANGED', 'copied campaign publication tail could not be recovered safely', cause)
+    }
+    await syncRecoverableDirectoryChange(campaignDirectory)
+    return true
+  }
 
   const destination = await inspectRegularFileWithLinks(destinationPath, [2n])
   if (

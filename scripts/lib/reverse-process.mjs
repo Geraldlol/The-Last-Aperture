@@ -228,30 +228,63 @@ function windowsSystemTool(environment, name) {
   return win32.join(root, 'System32', name)
 }
 
+const MAX_WINDOWS_BATCH_ARGUMENTS = 64
+
+function dynamicWindowsBatchBridgeSource(argCount) {
+  const placeholders = Array.from(
+    { length: argCount },
+    (_, index) => `"%LAST_APERTURE_BATCH_ARG_${String(index).padStart(2, '0')}%"`,
+  ).join(' ')
+  return [
+    '@echo off',
+    'setlocal DisableDelayedExpansion',
+    `"%LAST_APERTURE_BATCH_LAUNCHER%" ${placeholders}`,
+    'exit /b %ERRORLEVEL%',
+    '',
+  ].join('\r\n')
+}
+
 function prepareWindowsTarget(file, args, environment) {
-  if (!isWindowsBatchLauncher(file)) return { file, args, environment, batchBridge: null, adapterFiles: [] }
+  if (!isWindowsBatchLauncher(file)) {
+    return {
+      file,
+      args,
+      environment,
+      batchBridge: null,
+      dynamicBatchBridgeSource: null,
+      adapterFiles: [],
+    }
+  }
   if (
     typeof file !== 'string'
     || !win32.isAbsolute(file)
     || file.startsWith('\\\\')
     || /["\u0000-\u001f\u007f-\u009f]/u.test(file)
-    || args.length !== 19
+    || !Array.isArray(args)
+    || args.length < 1
+    || args.length > MAX_WINDOWS_BATCH_ARGUMENTS
     || args.some((argument) => (
       typeof argument !== 'string'
       || argument.length > 4_096
       || /["\u0000-\u001f\u007f-\u009f]/u.test(argument)
     ))
-  ) throw new Error('Windows batch launch requires the safe fixed 19-argument Ghidra profile')
+  ) {
+    throw new Error('Windows batch launch requires between 1 and 64 safe arguments')
+  }
   const targetEnvironment = { ...environment, LAST_APERTURE_BATCH_LAUNCHER: file }
   for (const [index, argument] of args.entries()) {
     targetEnvironment[`LAST_APERTURE_BATCH_ARG_${String(index).padStart(2, '0')}`] = argument
   }
+  const useFixedGhidraBridge = args.length === 19
   return {
     file: windowsSystemTool(environment, 'cmd.exe'),
     args: [],
     environment: targetEnvironment,
-    batchBridge: WINDOWS_GHIDRA_BATCH_BRIDGE_PATH,
-    adapterFiles: [WINDOWS_GHIDRA_BATCH_BRIDGE_PATH],
+    batchBridge: useFixedGhidraBridge ? WINDOWS_GHIDRA_BATCH_BRIDGE_PATH : null,
+    dynamicBatchBridgeSource: useFixedGhidraBridge
+      ? null
+      : dynamicWindowsBatchBridgeSource(args.length),
+    adapterFiles: useFixedGhidraBridge ? [WINDOWS_GHIDRA_BATCH_BRIDGE_PATH] : [],
   }
 }
 
@@ -374,8 +407,9 @@ export async function runWindowsJobProcess({
     if (stdoutObserver !== undefined && typeof stdoutObserver !== 'function') {
       throw new TypeError('stdout observer must be a function')
     }
-    if (stdoutObserver && stopMarkerPath !== undefined && stopMarkerPath !== null) {
-      throw new TypeError('stdout observation cannot share one Windows job stop marker')
+    const externalStopPath = assertStopMarkerPath(stopMarkerPath, 'win32')
+    if (externalStopPath !== null && await stopMarkerExists(externalStopPath)) {
+      return stoppedBeforeStartResult('win32', startedAt)
     }
     const target = prepareWindowsTarget(file, args, env)
     const fixedFiles = [WINDOWS_JOB_HELPER_PATH, ...target.adapterFiles]
@@ -385,6 +419,11 @@ export async function runWindowsJobProcess({
     const canonicalAdapterDirectory = await realpath(adapterDirectory)
     if (!adapterIdentity.isDirectory() || adapterIdentity.isSymbolicLink() || !samePath(canonicalAdapterDirectory, adapterDirectory)) {
       throw new Error('Windows job adapter scratch identity is invalid')
+    }
+    let batchBridge = target.batchBridge
+    if (target.dynamicBatchBridgeSource !== null) {
+      batchBridge = join(adapterDirectory, 'launch-batch.cmd')
+      await writeFile(batchBridge, target.dynamicBatchBridgeSource, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
     }
     const requestPath = join(adapterDirectory, 'request.json')
     const resultPath = join(adapterDirectory, 'result.json')
@@ -397,7 +436,7 @@ export async function runWindowsJobProcess({
       request_nonce: requestNonce,
       file: target.file,
       args: target.args,
-      batch_bridge: target.batchBridge,
+      batch_bridge: batchBridge,
       cwd,
       timeout_ms: timeoutMs,
       max_output_bytes: maxOutputBytes,
@@ -405,7 +444,7 @@ export async function runWindowsJobProcess({
       max_stderr_bytes: maxStderrBytes,
       log_paths: logPaths,
       max_log_bytes: maxLogBytes,
-      stop_marker_path: observerStopPath ?? assertStopMarkerPath(stopMarkerPath, 'win32'),
+      stop_marker_path: observerStopPath ?? externalStopPath,
       stdout_path: stdoutPath,
       stderr_path: stderrPath,
     }
@@ -415,6 +454,24 @@ export async function runWindowsJobProcess({
     let helperSettled = false
     let observedBytes = 0
     let observedIdentity = null
+    let externalStopForwarded = false
+    const forwardExternalStopMarker = async () => {
+      if (!stdoutObserver || externalStopPath === null || externalStopForwarded) return
+      let shouldStop = false
+      try {
+        shouldStop = await stopMarkerExists(externalStopPath)
+      } catch {
+        // Fail closed when the external stop marker cannot be inspected.
+        shouldStop = true
+      }
+      if (!shouldStop) return
+      externalStopForwarded = true
+      try {
+        await writeFile(observerStopPath, '', { flag: 'wx', mode: 0o600 })
+      } catch (writeError) {
+        if (writeError?.code !== 'EEXIST') throw writeError
+      }
+    }
     const stopForObserver = async (error) => {
       if (observerError) return
       observerError = error
@@ -472,6 +529,7 @@ export async function runWindowsJobProcess({
     }
     const observation = stdoutObserver ? (async () => {
       while (!helperSettled && !observerError) {
+        await forwardExternalStopMarker()
         await inspectObservedStdout()
         if (!helperSettled && !observerError) {
           await new Promise((resolveWait) => setTimeout(resolveWait, 5))
@@ -571,6 +629,7 @@ export async function runWindowsJobProcess({
       try { await cleanupAdapterDirectory(adapterDirectory, adapterIdentity) } catch {}
     }
     if (observerError) throw observerError
+    if (!targetMayHaveStarted && error instanceof TypeError) throw error
     return failedWindowsResult(startedAt, { targetMayHaveStarted })
   }
 }

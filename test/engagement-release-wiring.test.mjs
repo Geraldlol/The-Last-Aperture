@@ -137,6 +137,8 @@ test('capability registry declares bounded engagement orchestration exactly', ()
   assert.equal(engagement?.status, 'AVAILABLE_NARROW')
   assert.deepEqual(engagement?.commands, [
     'engage unleash',
+    'engage policy init',
+    'engage policy allow',
     'engage run',
     'engage resume',
     'engage status',

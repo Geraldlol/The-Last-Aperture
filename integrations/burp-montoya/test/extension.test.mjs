@@ -1,8 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile, readdir } from 'node:fs/promises'
+import { spawnSync } from 'node:child_process'
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { webPathTemplate } from '../../../scripts/lib/reverse-web-har.mjs'
 
 const integration = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const sourceRoot = path.join(integration, 'src', 'main', 'java')
@@ -61,9 +64,19 @@ test('capture output is value-free, bounded, deterministic, and create-only', as
   assert.match(exporter, /body_values_removed", true/)
   assert.match(exporter, /CREATE_NEW/)
   assert.doesNotMatch(exporter, /REPLACE_EXISTING/)
+  const sanitizer = await readFile(path.join(sourceRoot, 'dev', 'lastaperture', 'burp', 'CaptureSanitizer.java'), 'utf8')
   assert.match(exporter, /item\.put\("value", ""\)/)
   assert.match(exporter, /shape\.put\(String\.valueOf\(field\.get\("name"\)\), ""\)/)
-  assert.match(exporter, /pathTemplate\.replace\("\{value\}", "0"\)/)
+  assert.match(exporter, /\.replace\("\{integer\}", "0"\)/)
+  assert.match(exporter, /\.replace\("\{uuid\}", "00000000-0000-4000-8000-000000000000"\)/)
+  assert.match(exporter, /\.replace\("\{hex\}", "deadbeefdeadbeef"\)/)
+  assert.match(exporter, /\.replace\("\{segment\}", "redacted-segment"\)/)
+  assert.match(exporter, /\.replace\("\{value\}", "redacted-segment"\)/)
+  assert.match(sanitizer, /DEFAULT_PATH_LITERALS/)
+  assert.match(sanitizer, /"\{integer\}"/)
+  assert.match(sanitizer, /"\{uuid\}"/)
+  assert.match(sanitizer, /"\{hex\}"/)
+  assert.match(sanitizer, /"\{segment\}"/)
   assert.match(exporter, /result\.put\("httpVersion", CaptureSanitizer\.httpVersion/)
   assert.match(exporter, /result\.put\("method", CaptureSanitizer\.httpMethod/)
   assert.match(exporter, /representativeBodySize/)
@@ -115,4 +128,53 @@ test('local-path build helper compiles with the supplied API and excludes it fro
   assert.match(verify, /An exception has occurred in the compiler/)
   assert.doesNotMatch(verify, /Invoke-WebRequest|Start-BitsTransfer|curl|maven|gradle/i)
   assert.match(manifest, /Main-Class: dev\.lastaperture\.burp\.LastApertureBurpExtension/)
+})
+
+test('CaptureSanitizer segment classification and synthetic URL tokens round-trip through webPathTemplate', async (t) => {
+  const probeJavac = spawnSync('javac', ['--version'], { encoding: 'utf8', windowsHide: true })
+  if (probeJavac.error || probeJavac.status !== 0) {
+    t.skip('javac is unavailable in current test environment')
+    return
+  }
+  const dir = await mkdtemp(path.join(tmpdir(), 'rta-montoya-sanitizer-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const harnessPath = path.join(dir, 'SanitizerCheck.java')
+  await writeFile(harnessPath, [
+    'package dev.lastaperture.burp;',
+    'import java.util.Set;',
+    'public final class SanitizerCheck {',
+    '  public static void main(String[] args) {',
+    '    String raw = "/api/v2/users/42/orders/550e8400-e29b-41d4-a716-446655440000/0123456789abcdef0123/custom-slug/user@example.com";',
+    '    String tmpl = CaptureSanitizer.templatePath(raw, Set.of("users", "orders"));',
+    '    String synth = tmpl',
+    '      .replace("{integer}", "0")',
+    '      .replace("{uuid}", "00000000-0000-4000-8000-000000000000")',
+    '      .replace("{hex}", "deadbeefdeadbeef")',
+    '      .replace("{segment}", "redacted-segment")',
+    '      .replace("{value}", "redacted-segment");',
+    '    System.out.println(tmpl);',
+    '    System.out.println(synth);',
+    '  }',
+    '}',
+  ].join('\n'), 'utf8')
+
+  const sanitizerPath = path.join(sourceRoot, 'dev', 'lastaperture', 'burp', 'CaptureSanitizer.java')
+  const compiled = spawnSync('javac', ['--release', '17', '-proc:none', '-d', dir, sanitizerPath, harnessPath], {
+    encoding: 'utf8', windowsHide: true,
+  })
+  assert.equal(compiled.status, 0, compiled.stderr)
+
+  const executed = spawnSync('java', ['-cp', dir, 'dev.lastaperture.burp.SanitizerCheck'], {
+    encoding: 'utf8', windowsHide: true,
+  })
+  assert.equal(executed.status, 0, executed.stderr)
+  const [template, syntheticPath] = executed.stdout.trim().split(/\r?\n/)
+  assert.equal(
+    template,
+    '/api/v2/users/{integer}/orders/{uuid}/{hex}/{segment}/{value}',
+  )
+  assert.equal(
+    webPathTemplate(syntheticPath, { pathLiterals: ['users', 'orders'] }),
+    '/api/v2/users/{integer}/orders/{uuid}/{hex}/{segment}/{segment}',
+  )
 })

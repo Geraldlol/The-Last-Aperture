@@ -8,6 +8,7 @@ import {
   validateDatabaseConformanceResult,
   validateDatabaseConformanceRun,
 } from '../scripts/lib/database-conformance-contracts.mjs'
+import { getDatabaseAdapterRuleIds } from '../scripts/lib/database-adapters.mjs'
 
 const HASH = 'a'.repeat(64)
 const OTHER_HASH = 'b'.repeat(64)
@@ -306,4 +307,27 @@ test('attachable evidence cannot claim target proof or drift engine semantics', 
   assert.ok(validateDatabaseConformanceEvidence(ruleDrift).errors.some(
     ({ code }) => code === 'DATABASE_CONFORMANCE_EVIDENCE_RULE_DRIFT',
   ))
+
+  const perEngineEvidence = clone(evidence)
+  perEngineEvidence.source.state = 'COMPLETE_WITH_GAPS'
+  perEngineEvidence.engines = [perEngineEvidence.engines[0]]
+  assert.equal(validateDatabaseConformanceEvidence(perEngineEvidence).valid, true)
+})
+
+test('manifest validation accepts multi-engine supersets while preserving PostgreSQL and MySQL baseline', () => {
+  const mariadbRuleId = getDatabaseAdapterRuleIds('mariadb')[0]
+  assert.ok(mariadbRuleId)
+  const superset = clone(databaseConformanceManifest)
+  superset.engines.push({
+    engine_id: 'mariadb-11.4',
+    adapter_id: 'mariadb',
+    product: 'MariaDB',
+    image: `mariadb@sha256:${'d'.repeat(64)}`,
+    expected_server_version_pattern: '^11\\.4\\.',
+    scenario_rules: superset.scenarios.map((scenario) => ({
+      scenario_id: scenario.scenario_id,
+      adapter_rule_ids: [mariadbRuleId],
+    })),
+  })
+  assert.deepEqual(validateDatabaseConformanceManifest(superset).errors, [])
 })

@@ -318,6 +318,88 @@ function pointerLocation(document, tokens) {
  * context token is a digest of the representation with the declared field
  * replaced by a fixed sentinel; callers keep it in memory between reads.
  */
+const BLOCKED_IGNORE_SEGMENTS = new Set(['__proto__', 'prototype', 'constructor', '$red-team-audit-declared-mutation'])
+
+function stripIgnoredFieldsByName(node, ignoredNames) {
+  if (Array.isArray(node)) {
+    for (const item of node) stripIgnoredFieldsByName(item, ignoredNames)
+    return
+  }
+  if (node === null || typeof node !== 'object') return
+  if (Object.hasOwn(node, '$red-team-audit-declared-mutation')) return
+  for (const key of Object.keys(node)) {
+    if (ignoredNames.has(key)) {
+      delete node[key]
+    } else {
+      stripIgnoredFieldsByName(node[key], ignoredNames)
+    }
+  }
+}
+
+function applyIgnoreFieldsToContext(contextDocument, ignoreFields) {
+  if (ignoreFields === undefined) return
+  if (!Array.isArray(ignoreFields) || ignoreFields.length > 64) {
+    throw mutationError(
+      'HTTP_AUTHED_MUTATION_OBSERVATION_INVALID',
+      'mutation observation ignore_fields must be a bounded array',
+    )
+  }
+  const ignoredNames = new Set()
+  const ignoredPointers = []
+  for (const entry of ignoreFields) {
+    if (
+      typeof entry !== 'string'
+      || entry.length < 1
+      || entry.length > 256
+      || /[\u0000-\u001f\u007f]/.test(entry)
+    ) {
+      throw mutationError(
+        'HTTP_AUTHED_MUTATION_OBSERVATION_INVALID',
+        'mutation observation ignore_fields contains an invalid entry',
+      )
+    }
+    if (entry.startsWith('/')) {
+      const pointerTokens = jsonPointerTokens(entry)
+      if (pointerTokens.some((tok) => BLOCKED_IGNORE_SEGMENTS.has(tok))) {
+        throw mutationError(
+          'HTTP_AUTHED_MUTATION_OBSERVATION_INVALID',
+          'mutation observation ignore_fields pointer names a forbidden property',
+        )
+      }
+      ignoredPointers.push(pointerTokens)
+    } else {
+      if (BLOCKED_IGNORE_SEGMENTS.has(entry)) {
+        throw mutationError(
+          'HTTP_AUTHED_MUTATION_OBSERVATION_INVALID',
+          'mutation observation ignore_fields names a forbidden property',
+        )
+      }
+      ignoredNames.add(entry)
+    }
+  }
+  for (const pointerTokens of ignoredPointers) {
+    let loc
+    try {
+      loc = pointerLocation(contextDocument, pointerTokens)
+    } catch {
+      loc = null
+    }
+    if (loc === null) continue
+    const targetVal = loc.parent[loc.key]
+    if (targetVal && typeof targetVal === 'object' && Object.hasOwn(targetVal, '$red-team-audit-declared-mutation')) {
+      continue
+    }
+    if (Array.isArray(loc.parent)) {
+      loc.parent[loc.key] = { '$red-team-audit-ignored-field': true }
+    } else {
+      delete loc.parent[loc.key]
+    }
+  }
+  if (ignoredNames.size > 0) {
+    stripIgnoredFieldsByName(contextDocument, ignoredNames)
+  }
+}
+
 export function verifyTransientHttpAuthedJsonObservation({
   response,
   observation,
@@ -358,6 +440,7 @@ export function verifyTransientHttpAuthedJsonObservation({
     const contextDocument = structuredClone(document)
     const context = pointerLocation(contextDocument, tokens)
     context.parent[context.key] = { '$red-team-audit-declared-mutation': true }
+    applyIgnoreFieldsToContext(contextDocument, observation.ignore_fields)
     const contextToken = sha256Hex(Buffer.from(canonicalJson(contextDocument), 'utf8'))
     return {
       valueMatch: valueDigest === expectedDigest,
@@ -371,13 +454,21 @@ export function verifyTransientHttpAuthedJsonObservation({
 }
 
 function observationForPhase(action, phase) {
-  if (phase === 'BEFORE_READ') return action.before_read.observation
-  if (phase === 'AFTER_READ') return action.after_read.observation
-  if (phase === 'ROLLBACK_VERIFY') return action.rollback.verification_read.observation
-  throw mutationError(
-    'HTTP_AUTHED_MUTATION_PHASE_INVALID',
-    'mutation phase does not define an observation',
-  )
+  let raw
+  if (phase === 'BEFORE_READ') raw = action.before_read.observation
+  else if (phase === 'AFTER_READ') raw = action.after_read.observation
+  else if (phase === 'ROLLBACK_VERIFY') raw = action.rollback.verification_read.observation
+  else {
+    throw mutationError(
+      'HTTP_AUTHED_MUTATION_PHASE_INVALID',
+      'mutation phase does not define an observation',
+    )
+  }
+  const sharedIgnore = action.expected_mutation?.ignore_fields
+  if (sharedIgnore !== undefined && raw?.ignore_fields === undefined) {
+    return { ...raw, ignore_fields: sharedIgnore }
+  }
+  return raw
 }
 
 function expectedStatusesForPhase(action, phase) {
@@ -441,6 +532,7 @@ export async function runDeclaredHttpAuthedMutation({
   expectedCampaignGrantSha256,
   operatorId,
   credentialValue,
+  allowCredentialRotation = false,
   requestBodyBytes,
   rollbackBodyBytes,
   now = () => new Date(),
@@ -493,7 +585,8 @@ export async function runDeclaredHttpAuthedMutation({
   let mutationBody
   let rollbackBody
   try {
-    if (!browserSession && sha256Hex(credentialBytes) !== scope.credential.binding_sha256) {
+    const skipBinding = allowCredentialRotation === true || scope.credential?.allow_rotation === true
+    if (!browserSession && !skipBinding && sha256Hex(credentialBytes) !== scope.credential.binding_sha256) {
       throw mutationError(
         'HTTP_AUTHED_MUTATION_CREDENTIAL_BINDING_MISMATCH',
         'credential value does not match the sealed binding digest',
@@ -912,6 +1005,7 @@ export async function recoverDeclaredHttpAuthedMutation({
   existingLease,
   expectedCampaignGrantSha256,
   credentialValue,
+  allowCredentialRotation = false,
   rollbackBodyBytes,
   now = () => new Date(),
   transport,
@@ -1032,7 +1126,8 @@ export async function recoverDeclaredHttpAuthedMutation({
       })
   let rollbackBody
   try {
-    if (!browserSession && sha256Hex(credentialBytes) !== scope.credential.binding_sha256) {
+    const skipBinding = allowCredentialRotation === true || scope.credential?.allow_rotation === true
+    if (!browserSession && !skipBinding && sha256Hex(credentialBytes) !== scope.credential.binding_sha256) {
       throw mutationError(
         'HTTP_AUTHED_MUTATION_CREDENTIAL_BINDING_MISMATCH',
         'credential value does not match the sealed binding digest',

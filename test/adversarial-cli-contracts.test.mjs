@@ -192,6 +192,16 @@ test('scope target kinds require honest locator classes', () => {
   }
   assert.equal(validateAdversarialCurrentScope(remoteAsLocal).valid, false)
 
+  for (const locator of ['http://localhost:8080', 'https://localhost:8443', 'http://127.0.0.1:8080']) {
+    const validLocal = currentScope()
+    validLocal.targets[0] = {
+      ...validLocal.targets[0],
+      kind: 'local_service',
+      locator,
+    }
+    assert.equal(validateAdversarialCurrentScope(validLocal).valid, true, locator)
+  }
+
   const filesystemAsRepository = currentScope()
   filesystemAsRepository.targets[0].locator = 'file:///workspace'
   assert.equal(validateAdversarialCurrentScope(filesystemAsRepository).valid, false)

@@ -230,7 +230,15 @@ test('hard-linked files are rejected even when the other name is outside the out
   await mkdir(join(route, 'output'))
   const source = join(route, 'source.txt')
   await writeFile(source, 'shared')
-  await link(source, join(route, 'output', 'linked.txt'))
+  try {
+    await link(source, join(route, 'output', 'linked.txt'))
+  } catch (error) {
+    if (error?.code === 'EPERM' || error?.code === 'EACCES') {
+      t.skip('creating hard links is unavailable in this environment')
+      return
+    }
+    throw error
+  }
 
   await assert.rejects(
     bindEngagementOutput({ routeDirectory: route, relativePath: 'output' }),

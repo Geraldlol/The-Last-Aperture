@@ -27,9 +27,16 @@ export const PROOF_CONTAINER_PATH =
 const DOCKER_PREFIX = ['--context', 'default']
 const CONTAINER_NAME = /^rta-proof-[a-z0-9][a-z0-9-]{7,64}$/
 const CONTAINER_ID = /^[a-f0-9]{64}$/
-const FIXED_PROGRAMS = Object.freeze({
+export const FIXED_PROGRAMS = Object.freeze({
   node: '/usr/local/bin/node',
   npm: '/usr/local/bin/npm',
+  npx: '/usr/local/bin/npx',
+  python3: 'python3',
+  pytest: 'pytest',
+  go: 'go',
+  java: 'java',
+  cargo: 'cargo',
+  dotnet: 'dotnet',
 })
 const PROOF_WORKER_LABEL = 'dev.red-team-audit.proof-worker'
 const SERVICE_PROOF_PROTOCOL = 'loopback-tcp-v1'
@@ -79,33 +86,53 @@ export const SERVICE_PROOF_SUPERVISOR_SOURCE = [
   'process.once("SIGTERM",stop)',
   'process.once("SIGINT",stop)',
 ].join('\n')
-const LOOPBACK_PROBE_SOURCE = [
+export const LOOPBACK_PROBE_SOURCE = [
   'const {readFileSync}=require("node:fs")',
   'const net=require("node:net")',
   'const host=process.argv[1]',
   'const port=Number(process.argv[2])',
   'const timeoutMs=Number(process.argv[3])',
+  'const v4Allowed=new Set(["0100007F","7F000001","00000000"])',
+  'const v6Allowed=new Set([',
+  '"00000000000000000000000000000000",',
+  '"00000000000000000000000001000000",',
+  '"00000000000000000000000000000001",',
+  '"0000000000000000FFFF00000100007F",',
+  '"00000000000000000000FFFF7F000001",',
+  '"0000000000000000FFFF000000000000",',
+  '"00000000000000000000FFFF00000000"',
+  '])',
   'const listeners=[]',
+  'let tcpCount=0',
+  'let tcp6Count=0',
   'for(const path of ["/proc/net/tcp","/proc/net/tcp6"]){',
   'let text=""',
-  'try{text=readFileSync(path,"utf8")}catch{process.exit(2)}',
+  'try{text=readFileSync(path,"utf8")}catch(err){if(path==="/proc/net/tcp6"&&err&&err.code==="ENOENT")continue;process.exit(2)}',
   'for(const line of text.trim().split(/\\n/).slice(1)){',
   'const fields=line.trim().split(/\\s+/)',
   'if(fields.length<4||fields[3]!=="0A")continue',
   'const [address,portHex]=fields[1].split(":")',
-  'if(Number.parseInt(portHex,16)===port)listeners.push({path,address})',
+  'if(Number.parseInt(portHex,16)!==port)continue',
+  'const upper=String(address||"").toUpperCase()',
+  'if(path==="/proc/net/tcp")tcpCount+=1;else tcp6Count+=1',
+  'listeners.push({path,address:upper})',
   '}',
   '}',
   'if(listeners.length===0)process.exit(1)',
-  'if(listeners.length!==1||listeners[0].path!=="/proc/net/tcp"||listeners[0].address!=="0100007F")process.exit(3)',
+  'if(tcpCount>1||tcp6Count>1||listeners.some((item)=>item.path==="/proc/net/tcp"?!v4Allowed.has(item.address):!v6Allowed.has(item.address)))process.exit(3)',
   'let settled=false',
   'let timer',
-  'const socket=net.createConnection({host,port})',
-  'const finish=(code)=>{if(settled)return;settled=true;if(timer)clearTimeout(timer);socket.destroy();process.exit(code)}',
+  'let activeSocket=null',
+  'const finish=(code)=>{if(settled)return;settled=true;if(timer)clearTimeout(timer);activeSocket?.destroy();process.exitCode=code}',
+  'const connectTo=(targetHost,allowV6Fallback)=>{',
+  'const socket=net.createConnection({host:targetHost,port})',
+  'activeSocket=socket',
   'socket.once("connect",()=>finish(0))',
-  'socket.once("error",()=>finish(2))',
+  'socket.once("error",()=>{socket.destroy();if(allowV6Fallback&&!settled){connectTo("::1",false);return}finish(2)})',
+  '}',
   'timer=setTimeout(()=>finish(2),timeoutMs)',
-].join(';')
+  'connectTo(host,tcp6Count>0&&host!=="::1")',
+].join('\n')
 const DEPENDENCY_MANIFEST_DOMAIN =
   'red-team-audit/proof-dependency-manifest/v1\0'
 const DEPENDENCY_MANIFEST_FILES = Object.freeze([
@@ -339,6 +366,20 @@ function providerProfile(config) {
   }
 }
 
+const POSIX_DOCKER_RUNTIME_PATH = /^\/(?!\/)[^\u0000-\u001f\u007f\\]+$/u
+const WINDOWS_DOCKER_RUNTIME_PATH = /^[A-Za-z]:[\\/](?![\\/])[^\u0000-\u001f\u007f]+$/u
+
+export function isValidDockerRuntimePath(runtimePath) {
+  return typeof runtimePath === 'string'
+    && runtimePath.length >= 2
+    && runtimePath.length <= 4096
+    && (POSIX_DOCKER_RUNTIME_PATH.test(runtimePath) || WINDOWS_DOCKER_RUNTIME_PATH.test(runtimePath))
+    && !/["'<>|*?]/u.test(runtimePath)
+    && !/\s+-/u.test(runtimePath)
+    && !/[\\/]$/.test(runtimePath)
+    && !runtimePath.split(/[\\/]/u).some((segment) => segment === '.' || segment === '..')
+}
+
 export function normalizeProofWorkerConfig(value) {
   if (!validateProofWorkerSchema(value)) {
     const detail = validateProofWorkerSchema.errors
@@ -351,9 +392,9 @@ export function normalizeProofWorkerConfig(value) {
       'proof worker configuration is invalid: tmpfs_bytes must cover max_source_bytes',
     )
   }
-  if (value.runtime_path !== CONTROLLER_DOCKER_RUNTIME) {
+  if (!isValidDockerRuntimePath(value.runtime_path)) {
     throw new Error(
-      `proof worker configuration is invalid: runtime_path must equal ${CONTROLLER_DOCKER_RUNTIME}`,
+      'proof worker configuration is invalid: runtime_path must be a canonical local absolute executable path',
     )
   }
   return deepFreeze(structuredClone(value))
@@ -883,8 +924,8 @@ export async function transferProofSourceArchive(options) {
     timeoutMs,
   } = options
   if (!CONTAINER_NAME.test(containerName)) throw new Error('invalid proof container name')
-  if (dockerRuntimePath !== CONTROLLER_DOCKER_RUNTIME) {
-    throw new Error('proof archive transfer requires the controller Docker runtime')
+  if (!isValidDockerRuntimePath(dockerRuntimePath)) {
+    throw new Error('proof archive transfer requires a valid local absolute Docker runtime path')
   }
   if (typeof sourceRoot !== 'string' || !isAbsolute(sourceRoot)) {
     throw new Error('proof archive source must be an absolute local directory')

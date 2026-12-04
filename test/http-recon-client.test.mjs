@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash, X509Certificate } from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib'
 import { test } from 'node:test'
 
 import {
@@ -840,22 +841,50 @@ test('recon timer cleanup failure cannot overturn a settled response', async () 
   assert.equal(clearTimerCalls, 1)
 })
 
-test('transformed responses are rejected without decompression', async () => {
-  const harness = createHarness({
+test('supported compressed responses are decoded while unsupported encodings are denied', async () => {
+  for (const [encoding, compress] of [
+    ['gzip', gzipSync],
+    ['deflate', deflateSync],
+    ['br', brotliCompressSync],
+  ]) {
+    const payload = Buffer.from(`decoded-${encoding}-recon-body`)
+    const harness = createHarness({
+      headers: { 'content-encoding': encoding },
+      chunks: [compress(payload)],
+    })
+    const result = await probeHttps(baseOptions(harness))
+    assert.equal(result.status, 200)
+    assert.equal(result.body.size, payload.length)
+    assert.equal(result.body.sha256, createHash('sha256').update(payload).digest('hex'))
+  }
+
+  const corruptGzipHarness = createHarness({
     headers: { 'content-encoding': 'gzip' },
     chunks: [Buffer.from('not decompressed')],
   })
   await assert.rejects(
-    probeHttps(baseOptions(harness)),
+    probeHttps(baseOptions(corruptGzipHarness)),
+    (error) => {
+      assert.equal(error.code, 'HTTP_RECON_CONTENT_DECODE_FAILED')
+      assert.equal(error.request_may_have_been_sent, true)
+      return true
+    },
+  )
+
+  const unsupportedHarness = createHarness({
+    headers: { 'content-encoding': 'snappy' },
+    chunks: [Buffer.from('not decompressed')],
+  })
+  await assert.rejects(
+    probeHttps(baseOptions(unsupportedHarness)),
     (error) => {
       assert.equal(error.code, 'HTTP_RECON_CONTENT_ENCODING_DENIED')
       assert.equal(error.request_may_have_been_sent, true)
       return true
     },
   )
-  assert.equal(harness.requestOptions.headers['accept-encoding'], 'identity')
-  assert.equal(harness.request.destroyed, true)
-  assert.equal(harness.response.destroyed, true)
+  assert.equal(unsupportedHarness.request.destroyed, true)
+  assert.equal(unsupportedHarness.response.destroyed, true)
 })
 
 test('transport rejects undeclared target-specific response adapters before I/O', async () => {

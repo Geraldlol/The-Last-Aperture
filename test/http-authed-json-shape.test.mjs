@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib'
 import { test } from 'node:test'
 
 import {
@@ -186,11 +187,27 @@ test('observer ignores non-JSON representations and fails closed for malformed c
     },
   )
 
+  for (const [encoding, compress] of [
+    ['gzip', gzipSync],
+    ['deflate', deflateSync],
+    ['br', brotliCompressSync],
+  ]) {
+    const compressedShape = observeHttpAuthedJsonShape({
+      headers: [
+        { name: 'content-type', value: 'application/json' },
+        { name: 'content-encoding', value: encoding },
+      ],
+      bodyChunks: [compress(Buffer.from('{"value":"SYNTHETIC_COMPRESSED"}'))],
+      safeKeyNames: ['value'],
+    })
+    assert.deepEqual(compressedShape.key_names, ['value'])
+  }
+
   assert.throws(
     () => observeHttpAuthedJsonShape({
       headers: [
         { name: 'content-type', value: 'application/json' },
-        { name: 'content-encoding', value: 'gzip' },
+        { name: 'content-encoding', value: 'compress' },
       ],
       bodyChunks: [Buffer.from('{}')],
       safeKeyNames: ['value'],
@@ -275,4 +292,18 @@ test('shape sanitizer rejects injected values and returns canonical metadata', (
     }),
     { code: 'HTTP_AUTHED_JSON_SHAPE_INVALID' },
   )
+})
+
+test('JSON shape observer observes bounded safe keys automatically when safeKeyNames is omitted', () => {
+  const shape = observeHttpAuthedJsonShape({
+    ...jsonResponse({
+      items: [{ id: 1, title: 'alpha' }],
+      total: 1,
+      'unsafe space key': 'omitted',
+    }),
+  })
+  assert.deepEqual(shape.key_names, ['id', 'items', 'title', 'total'])
+  assert.equal(shape.omitted_key_count, 1)
+  assert.equal(shape.truncated, true)
+  assert.equal(JSON.stringify(shape).includes('alpha'), false)
 })

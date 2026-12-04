@@ -185,7 +185,7 @@ test('saved-bundle diagnostics stay read-only and do not imply analysis, fixes, 
     assert.equal(doctor.assessment, 'STATIC_ONLY')
     assert.equal(doctor.environment_coverage.basis, 'RECORDED_FILENAMES_ONLY')
     assert.equal(doctor.environment_coverage.deployment_evidence, 'NOT_ASSESSED')
-    assert.equal(doctor.environment_coverage.detected_profiles.find((profile) => profile.profile_id === 'python').execution_support, 'UNAVAILABLE')
+    assert.equal(doctor.environment_coverage.detected_profiles.find((profile) => profile.profile_id === 'python').execution_support, 'AVAILABLE_NARROW')
     assert.ok(doctor.workflows.every((workflow) => workflow.status !== 'READY'))
     assert.doesNotMatch(JSON.stringify([verdict, brief, doctor]), new RegExp(SOURCE_SENTINEL))
     assert.deepEqual(await digestTree(bundle), before)

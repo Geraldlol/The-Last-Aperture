@@ -669,7 +669,9 @@ export function createBrowserBridgeCompanion({
   }
 
   const ensureInitialized = () => {
-    if (initializationPromise === null) initializationPromise = initialize()
+    if (initializationPromise === null || (state.phase === 'IDLE' && !state.storageReady)) {
+      initializationPromise = initialize()
+    }
     return initializationPromise
   }
 

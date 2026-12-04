@@ -385,15 +385,15 @@ test('passive-only analysis accepts captured state-changing requests without net
   assert.ok(summary.coverageNotes.some((note) => /response evidence.*not.*captured|not assessed/i.test(note)))
 })
 
-test('crafted scans still refuse captured state-changing requests before target I/O', async (t) => {
-  const directory = await workspace(t, scope({ mutation: true }))
+test('crafted scans refuse POST without mutation and always refuse logout/destructive routes before target I/O', async (t) => {
+  const nonMutatingDir = await workspace(t, scope({ mutation: false }))
   const stateChanging = request()
   stateChanging.method = 'POST'
   let sends = 0
 
   await assert.rejects(
     () => runScan({
-      bundlePath: directory,
+      bundlePath: nonMutatingDir,
       requests: [stateChanging],
       registry: REGISTRY,
       now: NOW,
@@ -406,6 +406,7 @@ test('crafted scans still refuse captured state-changing requests before target 
   )
   assert.equal(sends, 0)
 
+  const directory = await workspace(t, scope({ mutation: true }))
   const stateChangingGet = request()
   stateChangingGet.url = 'https://api.example.test/session/logout'
   await assert.rejects(

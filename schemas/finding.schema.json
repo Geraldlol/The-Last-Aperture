@@ -195,8 +195,13 @@
       ]
     },
     "triage_authority": {
-      "description": "Controller-stamped provenance for a provider's triage decision. This release exposes no authenticated triage authority.",
-      "const": "UNAUTHENTICATED_PROVIDER_ASSERTION"
+      "description": "Controller-stamped or operator-attested provenance for a triage decision.",
+      "enum": [
+        "UNAUTHENTICATED_PROVIDER_ASSERTION",
+        "UNAUTHENTICATED_LEGACY_ASSERTION",
+        "OPERATOR_ATTESTED_TRIAGE",
+        "CONTROLLER_AUTHENTICATED_TRIAGE"
+      ]
     },
     "drop_reason": {
       "$ref": "#/$defs/nonEmptyString"
@@ -240,8 +245,13 @@
       ]
     },
     "verification_authority": {
-      "description": "Controller-stamped provenance for a provider's proof decision. This release exposes no authenticated semantic-oracle authority.",
-      "const": "UNAUTHENTICATED_PROVIDER_ASSERTION"
+      "description": "Controller-stamped or operator-attested provenance for a proof decision.",
+      "enum": [
+        "UNAUTHENTICATED_PROVIDER_ASSERTION",
+        "UNAUTHENTICATED_LEGACY_ASSERTION",
+        "OPERATOR_ATTESTED_PROOF",
+        "CONTROLLER_AUTHENTICATED_ORACLE"
+      ]
     },
     "disproof_basis": {
       "enum": [
@@ -785,15 +795,21 @@
       "pattern": "\\S"
     },
     "reachableFrom": {
-      "$comment": "Three values only: an entry point name, contingent:<entry point name>, or the literal unknown. A near-miss spelling must be rejected here rather than silently bypassing the reachability cap and the contingency disclosure.",
+      "$comment": "Named entry point (including exported-entrypoint / public-api for libraries and SDKs), contingent:<entry point name>, or the literal unknown. A near-miss spelling must be rejected here rather than silently bypassing the reachability cap and the contingency disclosure.",
       "allOf": [
         {
           "$ref": "#/$defs/nonEmptyString"
         },
         {
-          "oneOf": [
+          "anyOf": [
             {
               "const": "unknown"
+            },
+            {
+              "enum": [
+                "exported-entrypoint",
+                "public-api"
+              ]
             },
             {
               "pattern": "^contingent:\\s*\\S"

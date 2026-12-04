@@ -2766,12 +2766,24 @@ async function schedule(context, ledger, dependencies) {
     }
     break
   }
+  const unavailableRouteIds = new Set(
+    planEngagementRoutes({
+      targetKinds: [context.manifest.target.kind],
+      availableMaterial: new Set(),
+      completedRoutes: [],
+    })
+      .filter((item) => item.status === 'UNAVAILABLE')
+      .map((item) => item.route_id),
+  )
+  const isSettledOrUnavailable = (route) => (
+    route.outcome !== null || unavailableRouteIds.has(route.route_id)
+  )
   let finalSnapshot = ledger.snapshot()
   if (
     !finalSnapshot.terminal
     && !finalSnapshot.stop_requested
     && finalSnapshot.routes.length > 0
-    && finalSnapshot.routes.every((route) => route.outcome !== null)
+    && finalSnapshot.routes.every(isSettledOrUnavailable)
     && !finalSnapshot.routes.some((route) => (
       route.route_id === 'repository-audit'
       && route.outcome?.status === 'PARTIAL'
@@ -2781,8 +2793,8 @@ async function schedule(context, ledger, dependencies) {
     await withEngagementMutex(context.bundle, async () => {
       const liveLedger = await openLedger(context)
       const live = liveLedger.snapshot()
-      if (live.terminal || live.stop_requested || live.routes.some((route) => route.outcome === null)) return
-      const status = live.routes.every((route) => route.outcome.status === 'SUCCEEDED')
+      if (live.terminal || live.stop_requested || live.routes.some((route) => !isSettledOrUnavailable(route))) return
+      const status = live.routes.every((route) => route.outcome?.status === 'SUCCEEDED')
         ? 'COMPLETED'
         : 'COMPLETED_WITH_GAPS'
       const terminal = {

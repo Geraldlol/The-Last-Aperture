@@ -609,3 +609,95 @@ test('a child error remains unconfirmed even when the POSIX group later disappea
   assert.equal(result.spawn_error, true)
   assert.equal(result.termination_confirmed, false)
 })
+
+test('runWindowsJobProcess supports both stdoutObserver and external stopMarkerPath without collision', {
+  skip: process.platform !== 'win32',
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'last-aperture-observer-stop-'))
+  const stopMarkerPath = join(root, 'external-stop.json')
+  const observed = []
+  try {
+    const environment = {
+      ...sanitizedProcessEnvironment(),
+      SystemRoot: process.env.SystemRoot ?? 'C:\\Windows',
+    }
+    const result = await runWindowsJobProcess({
+      file: process.execPath,
+      args: ['--version'],
+      cwd: root,
+      env: environment,
+      timeoutMs: 5_000,
+      maxOutputBytes: 4_096,
+      stopMarkerPath,
+      stdoutObserver: (chunk) => {
+        observed.push(chunk.toString('utf8'))
+      },
+    }, {
+      invokeWindowsHelperImpl: async (invocation) => {
+        const requestPath = invocation.args[invocation.args.indexOf('-RequestPath') + 1]
+        const resultPath = invocation.args[invocation.args.indexOf('-ResultPath') + 1]
+        const request = JSON.parse(await readFile(requestPath, 'utf8'))
+        await writeFile(request.stdout_path, Buffer.from('chunk-1\n', 'utf8'))
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        await writeFile(stopMarkerPath, '{"stop":true}\n', 'utf8')
+        const deadline = Date.now() + 2_000
+        let forwarded = false
+        while (Date.now() < deadline) {
+          try {
+            await access(request.stop_marker_path)
+            forwarded = true
+            break
+          } catch {}
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        }
+        assert.equal(forwarded, true, 'external stop marker must forward to observer stop marker')
+        await writeFile(request.stderr_path, Buffer.alloc(0))
+        await writeFile(resultPath, JSON.stringify({
+          schema_version: '1.2.0',
+          request_nonce: request.request_nonce,
+          code: null,
+          timed_out: false,
+          stop_requested: true,
+          output_limit_exceeded: false,
+          log_limit_exceeded: false,
+          log_integrity_failed: false,
+          log_bytes: 0,
+          spawn_error: false,
+          termination_confirmed: true,
+          supervision: 'WINDOWS_JOB_OBJECT',
+          duration_ms: 25,
+        }))
+        return { code: 0, failed: false }
+      },
+    })
+    assert.equal(result.stop_requested, true)
+    assert.equal(result.termination_confirmed, true)
+    assert.equal(observed.join(''), 'chunk-1\n')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('runWindowsJobProcess supports Windows .cmd/.bat launchers with 1..64 safe arguments', {
+  skip: process.platform !== 'win32',
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'last-aperture-batch-args-'))
+  const batPath = join(root, 'tool-wrapper.cmd')
+  await writeFile(batPath, '@echo off\r\necho %~1:%~2:%~3\r\nexit /b 0\r\n', 'utf8')
+  try {
+    const environment = sanitizedProcessEnvironment()
+    const result = await runWindowsJobProcess({
+      file: batPath,
+      args: ['alpha', 'beta', 'gamma'],
+      cwd: root,
+      env: environment,
+      timeoutMs: 10_000,
+      maxOutputBytes: 4_096,
+    })
+    assert.equal(result.code, 0, result.stderr.toString('utf8'))
+    assert.equal(result.spawn_error, false)
+    assert.match(result.stdout.toString('utf8'), /alpha:beta:gamma/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

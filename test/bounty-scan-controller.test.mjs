@@ -216,6 +216,45 @@ test('passive rules collect leads from the untouched response', async () => {
   assert.equal(summary.coverage, 'NOT_ASSESSED_MISSING_RESPONSE_EVIDENCE')
 })
 
+test('crafted scan with passive class inspects full response headers and raw unnormalized body', async (t) => {
+  const dir = await workspace(8443)
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sealedScope = JSON.parse(await readFile(join(dir, 'scope.json'), 'utf8'))
+  const req = capture('http://127.0.0.1:8443', '/api/stable?q=widget')
+  const rawJwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlMTIzNDU2Nzg5MA'
+  await runScan({
+    bundlePath: dir,
+    requests: [req],
+    registry: REGISTRY,
+    roleId: 'alice',
+    now: NOW,
+    env: ENV,
+    classes: ['error-injection', 'passive'],
+    operatorAuthorizationReceipt: operatorAuthorizationFor({
+      scope: sealedScope,
+      requests: [req],
+      classes: ['error-injection', 'passive'],
+    }),
+    isAuthorizationRevoked: async () => false,
+    isOperatorStopRequested: async () => false,
+    fetchImpl: async () => new Response(JSON.stringify({ sessionJwt: rawJwt }), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        'x-powered-by': 'Express',
+        server: 'nginx/1.18.0',
+      },
+    }),
+    sleep: async () => {},
+    clock: () => 0,
+  })
+  const findings = JSON.parse(await readFile(join(dir, 'scan-findings.json'), 'utf8'))
+  const ruleIds = findings.passive.map((item) => item.rule_id)
+  assert.ok(ruleIds.includes('x-powered-by'), 'full debug headers must reach scanResponse')
+  assert.ok(ruleIds.includes('server-version'), 'version-bearing server header must reach scanResponse')
+  assert.ok(ruleIds.includes('jwt'), 'raw response body must be scanned before token normalization')
+})
+
 test('passive-only review accepts a captured POST without target I/O', async () => {
   const testbed = await startAuthzTestbed()
   const dir = await workspace(testbed.port)

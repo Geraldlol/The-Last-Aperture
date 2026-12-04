@@ -1,3 +1,4 @@
+import { summariseRuntimeText } from '../evidence-phi.mjs'
 import { buildReadOnlyCommand } from '../evidence-readonly-allowlist.mjs'
 import { validateCliLimits } from '../evidence-cli-runner.mjs'
 import {
@@ -25,15 +26,8 @@ const CAPABILITIES = Object.freeze({
   'impact-accounting': 'NATIVE',
 })
 
-// Metadata-only for text output: the line shapes, with anything after the first
-// `=` dropped. runtime.env-keys already returns key names only, so this is the
-// second belt on the same trousers rather than the only one.
-function summariseText(text) {
-  return text
-    .split(/\r?\n/)
-    .filter((line) => line.trim() !== '')
-    .map((line) => line.split('=')[0])
-    .join('\n')
+export function summariseText(text, options = {}) {
+  return summariseRuntimeText(text, options)
 }
 
 export function createRuntimeAdapter({
@@ -165,7 +159,9 @@ export function createRuntimeAdapter({
             payload: [{
               path: `observations/${prefix}.txt`,
               bytes: Buffer.from(
-                phiPolicy.capture_contents ? text : summariseText(text),
+                phiPolicy.capture_contents
+                  ? text
+                  : summariseText(text, { operationId: operation.operation_id }),
                 'utf8',
               ),
             }],

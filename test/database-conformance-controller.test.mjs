@@ -30,6 +30,8 @@ import {
   writeRunPlanBundle,
 } from '../scripts/lib/run-engine.mjs'
 import { renderMarkdownReport } from '../scripts/lib/report.mjs'
+import { PLATFORM_VERSION } from '../scripts/lib/version.mjs'
+import { main as runDatabaseConformanceCli } from '../scripts/database-conformance.mjs'
 
 async function temporaryParent(t) {
   const parent = await mkdtemp(join(tmpdir(), 'rta-database-lab-test-'))
@@ -47,6 +49,7 @@ test('planning writes an immutable outside-project bundle that validates', async
   })
   assert.equal(planned.directory, resolve(out))
   assert.equal(planned.run.state, 'PLANNED')
+  assert.equal(planned.run.tool.version, PLATFORM_VERSION)
   assert.deepEqual(planned.run.requested_engine_ids, [
     'mysql-8.4.10',
     'postgresql-18.4',
@@ -332,7 +335,7 @@ test('an engine oracle failure is durable FAILED evidence, not an aborted run', 
   assert.equal((await validateDatabaseConformanceBundle(out)).valid, true)
   await assert.rejects(
     loadDatabaseConformanceEvidence(out),
-    /only a COMPLETE two-engine conformance run may be attached/,
+    /only a COMPLETE or passing per-engine conformance run may be attached/,
   )
 })
 
@@ -410,6 +413,27 @@ test('a bundle lock rejects concurrent execution and is released afterward', asy
   releaseEngine()
   assert.equal((await first).state, 'COMPLETE_WITH_GAPS')
   assert.equal((await validateDatabaseConformanceBundle(out)).valid, true)
+  const subsetEvidence = await loadDatabaseConformanceEvidence(out)
+  assert.equal(subsetEvidence.source.state, 'COMPLETE_WITH_GAPS')
+  assert.deepEqual(subsetEvidence.engines.map((entry) => entry.engine_id), ['postgresql-18.4'])
+})
+
+test('database-conformance CLI run executes instead of throwing DATABASE_RUNTIME_ENROLLMENT_REQUIRED', async (t) => {
+  const parent = await temporaryParent(t)
+  const out = join(parent, 'cli-run')
+  await planDatabaseConformance({
+    out,
+    engineIds: ['postgresql-18.4'],
+  })
+  const badConfigPath = join(parent, 'missing-config.json')
+  await assert.rejects(
+    async () => runDatabaseConformanceCli(['run', out, badConfigPath]),
+    (error) => {
+      assert.notEqual(error.code, 'DATABASE_RUNTIME_ENROLLMENT_REQUIRED')
+      assert.match(error.message, /ENOENT|trusted configuration/i)
+      return true
+    },
+  )
 })
 
 test('stale lock recovery refuses live owners and removes only an unchanged dead lock', async (t) => {

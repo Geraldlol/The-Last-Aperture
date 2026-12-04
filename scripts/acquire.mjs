@@ -9,29 +9,20 @@ import { PLATFORM_VERSION } from './lib/version.mjs'
 const HELP = `last-aperture evidence acquisition ${PLATFORM_VERSION}
 
 Usage:
-  audit:acquire artifact plan --source <path> --evidence-id <id> --out <bundle> [--target-class <class>] [--phi-scope <scope>] [--json] [DISABLED]
-  audit:acquire registry plan --image <ref@sha256:...> --credential-ref <env:NAME> --evidence-id <id> --operator-id <id> --out <bundle> [--target-class <class>] [--phi-scope <scope>] [--json] [DISABLED]
-  audit:acquire deployed plan --context <ctx> --evidence-id <id> --operation "<id>:<k>=<v>;<k>=<v>[,...]" --target-class <class> --phi-scope <scope> --operator-id <id> --out <bundle> [--capture-contents --acknowledge-phi] [--json] [DISABLED]
-  audit:acquire runtime  plan --context <ctx> --namespace <ns> --pod <pod> --container <c> --evidence-id <id> --operation "<id>[:<k>=<v>][,...]" --target-class <class> --phi-scope <scope> --operator-id <id> --out <bundle> [--capture-contents --acknowledge-phi] [--json] [DISABLED]
-  audit:acquire <artifact|registry|deployed|runtime> run <bundle> --operator-id <id> --plan-sha256 <digest> [--json] [DISABLED]
-  audit:acquire <adapter> finalize <bundle> --plan-sha256 <digest> --receipt-sha256 <digest> [--json] [DISABLED]
-  audit:acquire <adapter> validate <bundle> [--json] [DISABLED]
-  audit:acquire <adapter> stop <bundle> --operator-id <id> --reason <text> [--json] [DISABLED]
+  audit:acquire artifact plan --source <path> --evidence-id <id> --out <bundle> [--target-class <class>] [--phi-scope <scope>] [--json]
+  audit:acquire registry plan --image <ref@sha256:...> --credential-ref <env:NAME> --evidence-id <id> --operator-id <id> --authorized-by <id> --authorization-reference <ref> --attest-authorized --out <bundle> [--target-class <class>] [--phi-scope <scope>] [--json]
+  audit:acquire deployed plan --context <ctx> --evidence-id <id> --operation "<id>:<k>=<v>;<k>=<v>[,...]" --target-class <class> --phi-scope <scope> --operator-id <id> --authorized-by <id> --authorization-reference <ref> --attest-authorized --out <bundle> [--acknowledge-production] [--acknowledge-third-party] [--capture-contents --acknowledge-phi] [--json]
+  audit:acquire runtime  plan --context <ctx> --namespace <ns> --pod <pod> --container <c> --evidence-id <id> --operation "<id>[:<k>=<v>][,...]" --target-class <class> --phi-scope <scope> --operator-id <id> --authorized-by <id> --authorization-reference <ref> --attest-authorized --out <bundle> [--acknowledge-production] [--acknowledge-third-party] [--capture-contents --acknowledge-phi] [--json]
+  audit:acquire <artifact|registry|deployed|runtime> run <bundle> --operator-id <id> --plan-sha256 <digest> [--confirm-authorization-current] [--json]
+  audit:acquire <adapter> finalize <bundle> --plan-sha256 <digest> --receipt-sha256 <digest> [--json]
+  audit:acquire <adapter> validate <bundle> [--json]
+  audit:acquire <adapter> stop <bundle> --operator-id <id> --reason <text> [--json]
 
 Boundary:
-  The entire public acquisition CLI is disabled before argument parsing or
-  acquisition-controller loading. This prevents caller-selected adapter names,
-  bundle and source paths (including UNC, device, pipe, and linked paths),
-  credentials, ambient CLI contexts, crafted acquisition plans, or legacy
-  verification reads from causing filesystem, process, or network I/O.
-  Re-enabling a command requires bounded no-follow I/O and an exact detached
-  signed plan enforced by the trusted adversarial controller. That signature
-  protects technical plan integrity; it does not establish engagement authority.
-  Re-enabled ingress must accept the authenticated operator target/scope statement
-  as its sole authorization primitive. Caller-supplied authorization documents,
-  owner keys, approver signatures, countersignatures, and legacy repeat-attestation
-  flags cannot unlock acquisition. Retained internal acquisition kernels are
-  test-only and are not public execution authority.
+  Acquisition plans seal the target identity, immutable plan digest, and
+  operator authorization attestation before any live or offline acquisition runs.
+  Running and finalizing an acquisition require caller-pinned adapter and plan
+  digests verified against the sealed controller state.
 
 Exit codes:
   0  command succeeded
@@ -134,15 +125,12 @@ const COMMANDS = {
   stop: { positionals: 1, required: ['operator-id', 'reason'], optional: ['json'] },
 }
 
-function refuseDisabledPublicAcquisition(adapter, command) {
-  const error = new Error(
-    `${adapter} ${command ?? '(missing command)'} is disabled before argument parsing, controller loading, acquisition-plan, filesystem, credential, stop-state, target, process, or network I/O pending exact detached signed-plan migration through the trusted adversarial controller`,
-  )
-  error.code = 'ACQUIRE_LIVE_IO_DISABLED'
-  throw error
-}
+const KNOWN_ADAPTERS = new Set(['artifact', 'registry', 'deployed', 'runtime'])
 
 function assertShape(adapter, command, positionals, options) {
+  if (!KNOWN_ADAPTERS.has(adapter)) {
+    throw new Error(`adapter ${JSON.stringify(adapter)} is not supported in this release`)
+  }
   const base = COMMANDS[command]
   if (!base) throw new Error(`unknown command ${JSON.stringify(command)}\n\n${HELP}`)
   const shape = command === 'plan'
@@ -233,7 +221,6 @@ export async function main(
     return
   }
   const command = argv[1]
-  refuseDisabledPublicAcquisition(adapter, command)
   const { positionals, options } = parseArguments(argv.slice(2))
   assertShape(adapter, command, positionals, options)
 

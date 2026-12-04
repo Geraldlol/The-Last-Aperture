@@ -512,15 +512,24 @@ test('held-handle record reads reject hard-link and symbolic-link substitutions'
   const attackerFile = join(hardLinkFixture.parent, 'attacker-controlled-record.json')
   await writeFile(attackerFile, await readFile(hardLinkRecord))
   await unlink(hardLinkRecord)
-  await link(attackerFile, hardLinkRecord)
-  await assert.rejects(
-    openEngagementLedger({
-      directory: hardLinkFixture.directory,
-      binding: binding(),
-      initialize: false,
-    }),
-    (error) => error.code === 'ENGAGEMENT_LEDGER_RECORD_INVALID',
-  )
+  let linked = false
+  try {
+    await link(attackerFile, hardLinkRecord)
+    linked = true
+  } catch (error) {
+    if (error?.code !== 'EPERM' && error?.code !== 'EACCES') throw error
+    t.diagnostic('hard-link creation is unavailable in this environment')
+  }
+  if (linked) {
+    await assert.rejects(
+      openEngagementLedger({
+        directory: hardLinkFixture.directory,
+        binding: binding(),
+        initialize: false,
+      }),
+      (error) => error.code === 'ENGAGEMENT_LEDGER_RECORD_INVALID',
+    )
+  }
 
   const symbolicFixture = await startedLedger(t, 'symbolic-link-substitution')
   const symbolicRecord = join(

@@ -141,20 +141,15 @@ async function readBoundedResponseBody(response, { abortController, withinDeadli
 // captured request pointing outside the sealed perimeter is refused here exactly
 // as a discovered host would be.
 export function approveRequestTarget({ request, sealedScope }) {
-  let parsed
-  try {
-    parsed = new URL(request.url)
-  } catch {
-    return { approval: null, refusal: { host: null, reason: 'candidate-unparsable', ruleId: 'none' } }
-  }
-  const port = parsed.port === '' ? (parsed.protocol === 'http:' ? 80 : 443) : Number.parseInt(parsed.port, 10)
   const { approved, refused } = gateCandidates({
     sealedScope,
-    candidates: [{ kind: 'host', value: parsed.hostname }],
-    port,
+    candidates: [{ kind: 'url', value: request?.url }],
   })
   if (approved.length === 0) {
-    return { approval: null, refusal: refused[0] }
+    return {
+      approval: null,
+      refusal: refused[0] ?? { host: null, reason: 'candidate-unparsable', ruleId: 'none' },
+    }
   }
   return { approval: approved[0], refusal: null }
 }
@@ -346,6 +341,20 @@ export async function replayAsRole({
       body: observed.body,
       contentType,
     }))
+    const observedHeaders = await withinDeadline(() => {
+      const map = {}
+      const source = responseMetadata.headers
+      if (source && typeof source.entries === 'function') {
+        for (const [key, value] of source.entries()) {
+          map[String(key).toLowerCase()] = String(value)
+        }
+      } else if (source && typeof source === 'object') {
+        for (const [key, value] of Object.entries(source)) {
+          map[String(key).toLowerCase()] = String(value)
+        }
+      }
+      return map
+    })
     if (onResponseSettled !== null) {
       responseSettled = true
       await withinDeadline(() => onResponseSettled({
@@ -358,6 +367,8 @@ export async function replayAsRole({
       refusal: null,
       role: role.id,
       contentType,
+      headers: observedHeaders,
+      rawBody: observed.body,
       responseTruncated: observed.truncated,
       normalized,
     }))

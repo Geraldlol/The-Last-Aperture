@@ -1,4 +1,5 @@
 import { SCOPE_ALLOW, decideScope } from './bounty-scope-kernel.mjs'
+import { canonicalizeCandidate } from './bounty-target.mjs'
 
 const APPROVAL_BRAND = '__scopeApproved'
 
@@ -30,6 +31,40 @@ export function gateCandidates({ sealedScope, candidates, port = DEFAULT_PORT })
   const refused = []
   for (const candidate of candidates) {
     if (candidate === null || typeof candidate !== 'object') continue
+
+    if (candidate.kind === 'url') {
+      const canonical = canonicalizeCandidate(candidate.value)
+      if (!canonical.ok) {
+        refused.push({ host: null, reason: canonical.reason, ruleId: 'none' })
+        continue
+      }
+      const decision = decideScope(sealedScope, candidate.value)
+      if (decision.decision === SCOPE_ALLOW) {
+        if (markerMissing) {
+          refused.push({
+            host: canonical.target.host,
+            reason: 'sealed-scope-user-agent-missing',
+            ruleId: decision.rule_id,
+          })
+          continue
+        }
+        approved.push({
+          [APPROVAL_BRAND]: true,
+          host: canonical.target.host,
+          port: canonical.target.port,
+          url: candidate.value,
+          ruleId: decision.rule_id,
+          userAgent,
+        })
+        continue
+      }
+      refused.push({
+        host: canonical.target.host,
+        reason: decision.reason,
+        ruleId: decision.rule_id,
+      })
+      continue
+    }
 
     // A wildcard SAN proves a zone exists but names no host. Probing the zone
     // itself would be inventing a target the source never actually observed.

@@ -23,7 +23,6 @@
     "proxy/",
     "schemas/",
     "scripts/",
-    "!scripts/audit.mjs.bak_diag",
     "SECURITY.md",
     "skills/",
     "tasks/",
@@ -44,7 +43,7 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "node --test",
+    "test": "node --test test/*.test.mjs integrations/burp-montoya/test/*.test.mjs",
     "test:source-check": "node --test test/source-check.test.mjs test/source-check-input.test.mjs test/source-check-cli.test.mjs test/source-check-evaluation.test.mjs test/capabilities.test.mjs",
     "audit:source-check": "node scripts/source-check.mjs",
     "evaluate:source-check": "node scripts/evaluate-source-check.mjs",
@@ -74,7 +73,7 @@
     "audit:adversarial": "node scripts/adversarial.mjs",
     "audit:engage": "node scripts/engage.mjs",
     "audit:reverse": "node scripts/reverse.mjs",
-    "conformance:bounty-kernel": "py -I -B proxy/conformance.py"
+    "conformance:bounty-kernel": "node scripts/run-bounty-kernel-conformance.mjs"
   },
   "dependencies": {
     "acorn": "8.15.0",

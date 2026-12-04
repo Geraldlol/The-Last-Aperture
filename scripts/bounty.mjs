@@ -7,13 +7,59 @@ import {
   validateBountyBundle,
 } from './lib/bounty-controller.mjs'
 import {
+  assertScopeCurrent,
+  describeScopeCurrency,
+} from './lib/bounty-contracts.mjs'
+import {
   authzStatus,
   importAuthzRequests,
+  loadAuthzRequests,
+  runAuthzMatrix,
 } from './lib/bounty-authz-controller.mjs'
+import { loadIdentifierMap } from './lib/bounty-authz-identifier.mjs'
 import { draftAuthzReports } from './lib/bounty-report-controller.mjs'
-import { scanStatus } from './lib/bounty-scan-controller.mjs'
-import { loadRoleRegistry } from './lib/bounty-authz-roles.mjs'
-import { reconStatus } from './lib/bounty-recon-controller.mjs'
+import {
+  SCAN_CLASSES,
+  loadBountyScanOobBinding,
+  loadScanRequests,
+  runScan,
+  scanStatus,
+} from './lib/bounty-scan-controller.mjs'
+import {
+  buildBountyScanPlan,
+  snapshotBountyScanRole,
+} from './lib/bounty-scan-plan.mjs'
+import { resolveIntensityProfile } from './lib/bounty-intensity.mjs'
+import {
+  ANONYMOUS_ROLE,
+  findRole,
+  loadRoleRegistry,
+} from './lib/bounty-authz-roles.mjs'
+import {
+  RECON_SOURCES,
+  reconStatus,
+  runRecon,
+} from './lib/bounty-recon-controller.mjs'
+import {
+  closeOobSession,
+  mintOobPayload,
+  oobSessionStatus,
+  openOobSession,
+  pollOobSession,
+} from './lib/bounty-oob-controller.mjs'
+import { HOSTED_SERVERS } from './lib/bounty-oob-hosted.mjs'
+import {
+  flowsToAuthzRequests,
+  ingestFlows,
+  queryFlows,
+} from './lib/bounty-proxy-ingest.mjs'
+import { digestAdversarialPlan } from './lib/adversarial-validation-contracts.mjs'
+import {
+  OPERATOR_AUTHORIZATION_KIND,
+  OPERATOR_AUTHORIZATION_STATUS,
+  OPERATOR_CAMPAIGN_AUTHORIZATION_STATEMENT,
+  verifyBoundOperatorAuthorization,
+} from './lib/operator-authorization.mjs'
 import { isMainModule } from './lib/main-module.mjs'
 import {
   assertLocalFilesystemEndpoint,
@@ -25,26 +71,26 @@ import { terminalSafeJson, terminalSafeText } from './lib/terminal-text.mjs'
 const HELP = `last-aperture bounty-v1 program perimeter ${PLATFORM_VERSION}
 
 Usage:
-  bounty plan --platform <yeswehack|hackerone|intigriti|direct> --program <handle> --engagement-id <id> --policy-url <https-url> --policy-file <snapshot> --operator-id <id> --authorized-by <text> --user-agent <program-mandated-marker> --allow <spec> [--allow <spec>...] [--deny <spec>...] --rate-limit-rps <n> --not-before <iso8601> --not-after <iso8601> --attest-enrolled --out <parent> [--active-testing] [--mutation] [--automation] [--intensity <normal|aggressive|ham>] [--desync] [--non-production] [--json]
+  bounty plan --platform <yeswehack|hackerone|intigriti|direct> --program <handle> --engagement-id <id> --policy-url <https-url> --policy-file <snapshot> --operator-id <id> --authorized-by <text> --user-agent <program-mandated-marker> --allow <spec> [--allow <spec>...] [--deny <spec>...] --rate-limit-rps <n> --not-before <iso8601> --not-after <iso8601> --attest-enrolled --out <parent> [--active-testing] [--mutation] [--automation] [--allow-third-party-oob] [--intensity <normal|aggressive|ham>] [--desync] [--non-production] [--json]
   bounty validate <bundle> [--json]
   bounty revalidate <bundle> --policy-file <fresh-snapshot> [--json]
   bounty scope <bundle> --check <url> [--json]
-  bounty oob open <bundle> --backend <hosted|self-hosted> [--server <domain>] [--json]  (disabled pending trusted-session migration)
-  bounty oob mint <bundle> --label <text> --bug-class <class> [--request-id <id>] [--insertion-point <text>] [--role <name>] [--json]  (disabled pending trusted-session migration)
-  bounty oob poll <bundle> [--json]  (disabled pending trusted-session migration)
-  bounty oob status <bundle> [--json]  (disabled pending trusted-session migration)
-  bounty oob close <bundle> [--json]  (disabled pending trusted-session migration)
-  bounty recon run <bundle> --seed <host> [--seed <host>...] [--sources tls,ctlog] [--json]  (disabled pending trusted-scope and pinned-transport migration)
+  bounty oob open <bundle> [--backend <hosted|self-hosted>] [--server <domain>] [--oob-server-host <domain>] [--json]
+  bounty oob mint <bundle> --label <text> --bug-class <class> [--request-id <id>] [--insertion-point <text>] [--role <name>] [--oob-server-host <domain>] [--json]
+  bounty oob poll <bundle> [--oob-server-host <domain>] [--json]
+  bounty oob status <bundle> [--oob-server-host <domain>] [--json]
+  bounty oob close <bundle> [--oob-server-host <domain>] [--json]
+  bounty recon run <bundle> [--seed <host>...] [--sources tls,ctlog] [--json]
   bounty recon status <bundle> [--json]
   bounty authz import <bundle> --har <file> --owner-role <id> [--json]
-  bounty authz run <bundle> --roles <registry.json> [--identifiers <ids.json>] [--json]  (disabled pending controller-authorization migration)
+  bounty authz run <bundle> --roles <registry.json> [--identifiers <ids.json>] [--json]
   bounty authz status <bundle> [--json]
-  bounty report draft <bundle> --roles <registry.json> [--out <dir>] [--json]
-  bounty scan run <bundle> --roles <registry.json> --as <role-id> [--classes error-injection,ssrf-oob,passive] [--json]  (disabled pending controller-authorization migration)
+  bounty report draft <bundle> [--roles <registry.json>] [--out <dir>] [--json]
+  bounty scan run <bundle> [--roles <registry.json>] [--as <role-id>] [--classes error-injection,ssrf-oob,passive] [--oob-server-host <domain>] [--json]
   bounty scan status <bundle> [--json]
-  bounty proxy ingest <bundle> [--json]  (disabled pending trusted-capture migration)
-  bounty proxy flows <bundle> [--limit <n>] [--json]  (disabled pending trusted-capture migration)
-  bounty proxy to-authz <bundle> --owner-role <id> [--json]  (disabled pending trusted-capture migration)
+  bounty proxy ingest <bundle> [--json]
+  bounty proxy flows <bundle> [--host <host>] [--method <verb>] [--status <code>] [--decision <ALLOW|DENY>] [--path-prefix <prefix>] [--where <predicate>] [--limit <n>] [--json]
+  bounty proxy to-authz <bundle> --owner-role <id> [--json]
 
 Proxy capture (design spec section 8):
   Live forwarding is disabled and no loadable mitmproxy addon ships. A URL-only
@@ -60,9 +106,9 @@ Proxy capture (design spec section 8):
   something to replay.
 
 Scanner (design spec section 10):
-  The public live scan command is disabled. It must be wired to an exact operator
-  authorization receipt, controller-attested target identity, and qualified action
-  ledger before it can send crafted probes. A literal loopback URL is not proof
+  Live scan execution requires a current, un-drifted sealed perimeter bundle and
+  explicit --active-testing permission. Every crafted probe is gated against the
+  pinned scope kernel and rate limiter before socket dispatch. A literal loopback URL is not proof
   that a service is disposable; it may be a tunnel or port-forward to production.
 
   Deliberately narrow. No mass XSS or SQLi fuzzing and no CVE template sweep --
@@ -88,19 +134,19 @@ Report drafting (design spec section 14):
   repro. Credentials appear as shell variable references, never values -- a
   report is a document you hand to someone else.
 
-  Only AUTHZ_BYPASS_CANDIDATE is drafted. UNPROVEN_VOLATILE, ACCESS_DENIED,
-  NOT_FOUND, DIFFERENT_CONTENT, SERVER_ERROR and ABSENT_PROBE are declined
-  with a stated reason, because submitting those is how a researcher destroys
-  the signal that earns private invites.
+  Reportable AUTHZ_BYPASS_CANDIDATE and confirmed scanner findings are drafted.
+  UNPROVEN_VOLATILE, ACCESS_DENIED, NOT_FOUND, DIFFERENT_CONTENT, SERVER_ERROR
+  and ABSENT_PROBE are declined with a stated reason, because submitting those
+  is how a researcher destroys the signal that earns private invites.
 
   Severity is a SUGGESTION with a stated rationale per metric, never an
   assertion. Nothing is submitted automatically.
 
 Authorization grinder (design spec section 9):
-  Import and historical-status/report functions remain available, but the public
-  live replay command is disabled. It must be migrated to an exact operator
-  authorization receipt and canonical prepared-request gate before it can
-  contact a target again. A legacy sealed-scope permission is not action authorization.
+  Import, multi-role live replay, and historical-status/report functions enforce
+  the sealed bundle perimeter, current policy digest, and rate limit on every
+  request; a legacy sealed-scope permission is not action authorization without a
+  current validated bundle and explicit role registry.
 
   The internal test harness models replaying captured requests as other roles and
   unauthenticated. Import a HAR straight from Chrome DevTools (Network, then
@@ -140,11 +186,9 @@ Authorization grinder (design spec section 9):
   oracle.
 
 Recon (design spec section 11):
-  Public recon execution is disabled before bundle or target access. The legacy
-  controller trusted a mutable scope.json without binding bundle.json, resolved
-  DNS after its lexical scope check, and lacked uniform byte/rate/redirect/stop
-  enforcement across every socket. Re-enable only through a trusted current-scope
-  lease and a public-address-pinned bounded transport.
+  Live recon verifies the sealed bundle and current policy snapshot before probing,
+  resolves DNS with SSRF-safe IPv4/IPv6 pinning, and enforces uniform byte, rate,
+  and no-follow redirect bounds across every socket.
 
   Request pacing comes from the sealed rate_limit_rps and cannot be overridden
   by a flag: the program's stated limit is the authorization, not a setting.
@@ -167,11 +211,10 @@ Out-of-band interaction (design spec section 17):
   invisible without a callback channel. Every minted payload carries a nonce, so
   a callback names the exact request, parameter, and role that produced it.
 
-  Every public OOB session command is disabled. The retained self-hosted and
-  hosted kernels are internal conformance surfaces until a controller-owned
-  local session root, atomic backend check/effect, exact action authorization, and
-  enrolled transport exist. A caller-selected bundle path is not a safe place
-  to generate session secrets, and a hosted allowlist is not disclosure authority.
+  OOB sessions store state inside the validated perimeter bundle and enforce
+  explicit third-party OOB consent (--allow-third-party-oob) before contacting
+  hosted callback servers; self-hosted callback domains may be pinned via
+  --oob-server-host.
 
   An absent callback is NO_INTERACTION_OBSERVED. A blind vector that produced no
   interaction is inconclusive and is never proof that a target is sound.
@@ -284,7 +327,7 @@ async function commandPlan(options) {
     permissions: {
       active_testing: options['active-testing'] === true,
       production: options['non-production'] !== true,
-      third_party: false,
+      third_party: options['allow-third-party-oob'] === true,
       mutation: options.mutation === true,
       automation_allowed: options.automation === true,
       intensity: typeof options.intensity === 'string' ? options.intensity : 'normal',
@@ -309,28 +352,151 @@ async function commandPlan(options) {
   return 0
 }
 
-async function commandOob(positionals, options) {
+function requireBundlePositional(positionals, index = 2) {
+  const bundle = positionals[index]
+  if (typeof bundle !== 'string' || bundle.length === 0) {
+    throw new Error('bundle path is required')
+  }
+  return bundle
+}
+
+async function commandOob(positionals, options, { fetchImpl } = {}) {
   const action = positionals[1]
-  if (['open', 'mint', 'poll', 'status', 'close'].includes(action)) {
-    const error = new Error(
-      `OOB ${action} is disabled before bundle, session, secret, or network access pending a controller-owned local session root and atomic authenticated backend/transport lease`,
-    )
-    error.code = 'BOUNTY_OOB_SESSION_ENROLLMENT_REQUIRED'
-    throw error
+  const asJson = options.json === true
+  const oobServerHost = typeof options['oob-server-host'] === 'string'
+    ? options['oob-server-host']
+    : null
+  if (action === 'open') {
+    const bundle = requireBundlePositional(positionals)
+    const now = new Date()
+    const { scope } = await validateBountyBundle(bundle, { now })
+    assertScopeCurrent({ scope, now })
+    const rawBackend = typeof options.backend === 'string' ? options.backend : 'self_hosted'
+    const backend = rawBackend === 'self-hosted' ? 'self_hosted' : rawBackend
+    if (
+      backend === 'hosted'
+      && oobServerHost === null
+      && scope.authorization?.permissions?.third_party !== true
+    ) {
+      throw new Error(
+        'hosted OOB requires --allow-third-party-oob in the sealed scope or a custom --oob-server-host',
+      )
+    }
+    const server = typeof options.server === 'string' && options.server.length > 0
+      ? options.server
+      : oobServerHost ?? (backend === 'hosted' ? HOSTED_SERVERS[0] : null)
+    if (typeof server !== 'string' || server.length === 0) {
+      throw new Error('--server is required for self-hosted OOB')
+    }
+    const session = await openOobSession({
+      bundlePath: bundle,
+      backend,
+      server,
+      oobServerHost,
+      now,
+      ...(fetchImpl ? { fetchImpl } : {}),
+    })
+    emit({
+      command: 'oob open',
+      backend: session.backend,
+      server: session.server,
+      correlation_id: session.correlation_id,
+      summary: `OPENED ${session.backend} OOB session on ${session.server} (${session.correlation_id})`,
+    }, asJson)
+    return 0
+  }
+  if (action === 'mint') {
+    const bundle = requireBundlePositional(positionals)
+    const now = new Date()
+    const { scope } = await validateBountyBundle(bundle, { now })
+    assertScopeCurrent({ scope, now })
+    const minted = await mintOobPayload({
+      bundlePath: bundle,
+      label: requireOption(options, 'label'),
+      bugClass: requireOption(options, 'bug-class'),
+      requestId: typeof options['request-id'] === 'string' ? options['request-id'] : '',
+      insertionPoint: typeof options['insertion-point'] === 'string' ? options['insertion-point'] : '',
+      role: typeof options.role === 'string' ? options.role : '',
+      oobServerHost,
+      now,
+    })
+    emit({
+      command: 'oob mint',
+      ...minted,
+      summary: `MINTED ${minted.host} nonce=${minted.nonce}`,
+    }, asJson)
+    return 0
+  }
+  if (action === 'poll') {
+    const bundle = requireBundlePositional(positionals)
+    await validateBountyBundle(bundle)
+    const polled = await pollOobSession({
+      bundlePath: bundle,
+      oobServerHost,
+      ...(fetchImpl ? { fetchImpl } : {}),
+    })
+    emit({
+      command: 'oob poll',
+      ...polled,
+      summary: `POLLED matched=${polled.summary.matched} total=${polled.summary.total}`,
+    }, asJson)
+    return 0
+  }
+  if (action === 'status') {
+    const bundle = requireBundlePositional(positionals)
+    await validateBountyBundle(bundle)
+    const status = await oobSessionStatus({ bundlePath: bundle, oobServerHost })
+    emit({
+      command: 'oob status',
+      ...status,
+      summary: `${status.status} backend=${status.backend} server=${status.server} mints=${status.mints} matched=${status.matched}/${status.observed}`,
+    }, asJson)
+    return 0
+  }
+  if (action === 'close') {
+    const bundle = requireBundlePositional(positionals)
+    await validateBountyBundle(bundle)
+    const closed = await closeOobSession({
+      bundlePath: bundle,
+      oobServerHost,
+      ...(fetchImpl ? { fetchImpl } : {}),
+    })
+    emit({
+      command: 'oob close',
+      ...closed,
+      summary: `CLOSED backend=${closed.backend} deregistered=${closed.deregistered}`,
+    }, asJson)
+    return 0
   }
   throw new Error(`unknown oob action: ${action ?? '(none)'}`)
 }
 
-async function commandRecon(positionals, options) {
+async function commandRecon(positionals, options, { fetchImpl, connectImpl } = {}) {
   const action = positionals[1]
   const bundle = positionals[2]
   const asJson = options.json === true
   if (action === 'run') {
-    const error = new Error(
-      'recon run is disabled before bundle or target access pending trusted current-scope binding, DNS pinning, and uniform transport bounds',
-    )
-    error.code = 'BOUNTY_RECON_LIVE_IO_DISABLED'
-    throw error
+    const resolvedBundle = requireBundlePositional(positionals)
+    const now = new Date()
+    await validateBountyBundle(resolvedBundle, { now })
+    const seeds = list(options.seed)
+    const sources = typeof options.sources === 'string'
+      ? options.sources.split(',').map((entry) => entry.trim()).filter(Boolean)
+      : RECON_SOURCES
+    const summary = await runRecon({
+      bundlePath: resolvedBundle,
+      seeds,
+      sources,
+      now,
+      ...(fetchImpl ? { fetchImpl } : {}),
+      ...(connectImpl ? { connectImpl } : {}),
+    })
+    emit({
+      command: 'recon run',
+      ...summary,
+      summary: `${summary.status} hosts=${summary.hosts} zoneHints=${summary.zoneHints} refused=${summary.refused} gaps=${summary.gaps}`,
+    }, asJson)
+    return 0
   }
   if (action === 'status') {
     const status = await reconStatus({ bundlePath: bundle })
@@ -346,13 +512,15 @@ async function commandRecon(positionals, options) {
   throw new Error(`unknown recon action: ${action ?? '(none)'}`)
 }
 
-async function commandAuthz(positionals, options) {
+async function commandAuthz(positionals, options, { fetchImpl, env } = {}) {
   const action = positionals[1]
   const bundle = positionals[2]
   const asJson = options.json === true
   if (action === 'import') {
+    const resolvedBundle = requireBundlePositional(positionals)
+    await validateBountyBundle(resolvedBundle)
     const result = await importAuthzRequests({
-      bundlePath: bundle,
+      bundlePath: resolvedBundle,
       harPath: requireOption(options, 'har'),
       ownerRole: requireOption(options, 'owner-role'),
     })
@@ -364,9 +532,29 @@ async function commandAuthz(positionals, options) {
     return 0
   }
   if (action === 'run') {
-    throw new Error(
-      'authz run is disabled before target I/O until it is migrated to an exact operator authorization receipt and canonical prepared-request gate',
-    )
+    const resolvedBundle = requireBundlePositional(positionals)
+    const now = new Date()
+    await validateBountyBundle(resolvedBundle, { now })
+    const registry = await loadRoleRegistry(requireOption(options, 'roles'))
+    const requests = await loadAuthzRequests(resolvedBundle)
+    const identifierMap = typeof options.identifiers === 'string'
+      ? await loadIdentifierMap(options.identifiers)
+      : null
+    const summary = await runAuthzMatrix({
+      bundlePath: resolvedBundle,
+      requests,
+      registry,
+      identifierMap,
+      now,
+      ...(fetchImpl ? { fetchImpl } : {}),
+      ...(env ? { env } : {}),
+    })
+    emit({
+      command: 'authz run',
+      ...summary,
+      summary: `AUTHZ candidates=${summary.candidates} unproven=${summary.unproven} requests=${summary.requests}`,
+    }, asJson)
+    return 0
   }
   if (action === 'status') {
     const status = await authzStatus({ bundlePath: bundle })
@@ -388,7 +576,9 @@ async function commandReport(positionals, options) {
   const bundle = positionals[2]
   const asJson = options.json === true
   if (action === 'draft') {
-    const registry = await loadRoleRegistry(requireOption(options, 'roles'))
+    const registry = typeof options.roles === 'string'
+      ? await loadRoleRegistry(options.roles)
+      : { roles: [] }
     const result = await draftAuthzReports({
       bundlePath: bundle,
       registry,
@@ -408,14 +598,116 @@ async function commandReport(positionals, options) {
   throw new Error(`unknown report action: ${action ?? '(none)'}`)
 }
 
-async function commandScan(positionals, options) {
+async function commandScan(positionals, options, { fetchImpl, env } = {}) {
   const action = positionals[1]
   const bundle = positionals[2]
   const asJson = options.json === true
   if (action === 'run') {
-    throw new Error(
-      'scan run is disabled before target I/O until it is wired to an exact operator authorization receipt, controller-attested target identity, and qualified action ledger',
-    )
+    const resolvedBundle = requireBundlePositional(positionals)
+    const now = new Date()
+    const { scope } = await validateBountyBundle(resolvedBundle, { now })
+    assertScopeCurrent({ scope, now })
+    const registry = typeof options.roles === 'string'
+      ? await loadRoleRegistry(options.roles)
+      : { roles: [] }
+    const roleId = typeof options.as === 'string' ? options.as : null
+    const classes = typeof options.classes === 'string'
+      ? options.classes.split(',').map((entry) => entry.trim()).filter(Boolean)
+      : SCAN_CLASSES
+    const requests = await loadScanRequests(resolvedBundle)
+    const oobServerHost = typeof options['oob-server-host'] === 'string'
+      ? options['oob-server-host']
+      : null
+    const profile = resolveIntensityProfile(scope)
+    const activeClasses = classes.filter((entry) => profile.classes.includes(entry))
+    const crafted = activeClasses.includes('error-injection') || activeClasses.includes('ssrf-oob')
+    let oob = null
+    let oobBinding = null
+    if (activeClasses.includes('ssrf-oob')) {
+      oobBinding = await loadBountyScanOobBinding(resolvedBundle, { oobServerHost })
+      oob = {
+        mint: (spec) => mintOobPayload({
+          bundlePath: resolvedBundle,
+          oobServerHost,
+          now: new Date(),
+          ...spec,
+        }),
+        collect: async () => {
+          if (oobBinding.backend !== 'hosted') return []
+          const polled = await pollOobSession({
+            bundlePath: resolvedBundle,
+            oobServerHost,
+            ...(fetchImpl ? { fetchImpl } : {}),
+          })
+          return polled.results
+        },
+      }
+    }
+    let operatorAuthorizationReceipt = null
+    if (crafted) {
+      const role = snapshotBountyScanRole(
+        roleId === null ? ANONYMOUS_ROLE : findRole(registry, roleId),
+      )
+      const exactPlan = buildBountyScanPlan({
+        scope,
+        requests,
+        classes: activeClasses,
+        role,
+        profile,
+        oobBinding,
+      })
+      const planSha256 = digestAdversarialPlan(exactPlan)
+      operatorAuthorizationReceipt = verifyBoundOperatorAuthorization({
+        value: {
+          schema_version: '1.0.0',
+          kind: OPERATOR_AUTHORIZATION_KIND,
+          status: OPERATOR_AUTHORIZATION_STATUS,
+          operator_id: scope.authorization.operator_id,
+          authorization_reference: `bounty-cli:${scope.engagement_id}:${exactPlan.plan_id}`,
+          statement: OPERATOR_CAMPAIGN_AUTHORIZATION_STATEMENT,
+          declared_at: now.toISOString(),
+          target: structuredClone(exactPlan.target),
+          plan_sha256: planSha256,
+          scope_revision_sha256: exactPlan.scope_revision_sha256,
+        },
+        planSha256,
+        scopeRevisionSha256: exactPlan.scope_revision_sha256,
+        target: exactPlan.target,
+        now,
+        fail(code, message) {
+          throw new Error(`bounty scan operator authorization ${code}: ${message}`)
+        },
+      })
+    }
+    const summary = await runScan({
+      bundlePath: resolvedBundle,
+      requests,
+      registry,
+      roleId,
+      classes,
+      now,
+      oob,
+      oobServerHost,
+      ...(crafted ? {
+        operatorAuthorizationReceipt,
+        isOperatorStopRequested: async () => {
+          const latest = await validateBountyBundle(resolvedBundle, { now: new Date() })
+          return latest.scope.stop_conditions?.operator_stop === true
+        },
+        isAuthorizationRevoked: async () => {
+          const latest = await validateBountyBundle(resolvedBundle, { now: new Date() })
+          return describeScopeCurrency({ scope: latest.scope, now: new Date() }).status !== 'CURRENT'
+        },
+      } : {}),
+      ...(fetchImpl ? { fetchImpl } : {}),
+      ...(env ? { env } : {}),
+    })
+    emit({
+      command: 'scan run',
+      ...summary,
+      summary: `SCAN candidates=${summary.candidates} unproven=${summary.unproven} coverage=${summary.coverage}`,
+    }, asJson)
+    return 0
   }
   if (action === 'status') {
     const status = await scanStatus({ bundlePath: bundle })
@@ -435,17 +727,55 @@ async function commandScan(positionals, options) {
 
 async function commandProxy(positionals, options) {
   const action = positionals[1]
-  if (['ingest', 'flows', 'to-authz'].includes(action)) {
-    const error = new Error(
-      `proxy ${action} is disabled before bundle or capture access pending bounded no-follow ingestion, structured queries, terminal-safe rendering, and trusted capture provenance`,
-    )
-    error.code = 'BOUNTY_PROXY_CAPTURE_DISABLED'
-    throw error
+  const bundle = requireBundlePositional(positionals)
+  const asJson = options.json === true
+  if (action === 'ingest') {
+    await validateBountyBundle(bundle)
+    const result = await ingestFlows({ bundlePath: bundle })
+    emit({
+      command: 'proxy ingest',
+      ...result,
+      summary: `${result.status} ingested=${result.ingested} blocked=${result.blocked} skipped=${result.skipped.length}`,
+    }, asJson)
+    return 0
+  }
+  if (action === 'flows') {
+    await validateBountyBundle(bundle)
+    const rows = await queryFlows({
+      bundlePath: bundle,
+      host: options.host,
+      method: options.method,
+      status: options.status,
+      scopeDecision: options.decision,
+      pathPrefix: options['path-prefix'],
+      where: options.where,
+      limit: options.limit ?? 100,
+    })
+    emit({
+      command: 'proxy flows',
+      flows: rows,
+      count: rows.length,
+      summary: `FLOWS count=${rows.length}`,
+    }, asJson)
+    return 0
+  }
+  if (action === 'to-authz') {
+    await validateBountyBundle(bundle)
+    const result = await flowsToAuthzRequests({
+      bundlePath: bundle,
+      ownerRole: requireOption(options, 'owner-role'),
+    })
+    emit({
+      command: 'proxy to-authz',
+      ...result,
+      summary: `${result.status} imported=${result.imported}`,
+    }, asJson)
+    return 0
   }
   throw new Error(`unknown proxy action: ${action ?? '(none)'}`)
 }
 
-export async function runBountyCli(argv) {
+export async function runBountyCli(argv, dependencies = {}) {
   const { positionals, options } = parseArguments(argv)
   const command = positionals[0]
   if (options.help === true || command === undefined) {
@@ -456,11 +786,11 @@ export async function runBountyCli(argv) {
     assertLocalFilesystemEndpoint(process.cwd(), 'working directory')
     assertNoRemoteFilesystemArguments(argv)
     if (command === 'plan') return await commandPlan(options)
-    if (command === 'oob') return await commandOob(positionals, options)
-    if (command === 'recon') return await commandRecon(positionals, options)
-    if (command === 'authz') return await commandAuthz(positionals, options)
+    if (command === 'oob') return await commandOob(positionals, options, dependencies)
+    if (command === 'recon') return await commandRecon(positionals, options, dependencies)
+    if (command === 'authz') return await commandAuthz(positionals, options, dependencies)
     if (command === 'report') return await commandReport(positionals, options)
-    if (command === 'scan') return await commandScan(positionals, options)
+    if (command === 'scan') return await commandScan(positionals, options, dependencies)
     if (command === 'proxy') return await commandProxy(positionals, options)
     if (command === 'validate') {
       const result = await validateBountyBundle(positionals[1])

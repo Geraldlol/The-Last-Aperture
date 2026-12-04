@@ -291,13 +291,18 @@ test('a malformed stop marker fails closed instead of resuming acquisition', asy
   )
 })
 
-test('stop publication never overwrites a hard-linked outside file', async () => {
+test('stop publication never overwrites a hard-linked outside file', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'rta-acquire-stop-link-'))
   const out = join(root, 'ev')
   const outside = join(root, 'outside.json')
   await mkdir(out)
   await writeFile(outside, 'outside')
-  await link(outside, join(out, 'acquisition-stop.json'))
+  try {
+    await link(outside, join(out, 'acquisition-stop.json'))
+  } catch (error) {
+    if (['EPERM', 'EACCES'].includes(error?.code)) return t.skip(`hard links unavailable: ${error.code}`)
+    throw error
+  }
   await assert.rejects(
     () => requestAcquisitionStop({ bundle: out, operatorId: 'gmaida', reason: 'scope change' }),
     /unsafe|linked|stop/i,
@@ -305,14 +310,19 @@ test('stop publication never overwrites a hard-linked outside file', async () =>
   assert.equal(await readFile(outside, 'utf8'), 'outside')
 })
 
-test('a hard-linked plan is rejected before any adapter dispatch', async () => {
+test('a hard-linked plan is rejected before any adapter dispatch', async (t) => {
   const out = await scratch()
   const planned = await planAcquisition({ adapterId: 'artifact', request, out })
   const planPath = join(out, 'acquisition-plan.json')
   const outside = join(await mkdtemp(join(tmpdir(), 'rta-acquire-plan-link-')), 'outside.json')
   await writeFile(outside, await readFile(planPath))
   await unlink(planPath)
-  await link(outside, planPath)
+  try {
+    await link(outside, planPath)
+  } catch (error) {
+    if (['EPERM', 'EACCES'].includes(error?.code)) return t.skip(`hard links unavailable: ${error.code}`)
+    throw error
+  }
   await assert.rejects(
     () => runAcquisition({
       bundle: out,
@@ -432,7 +442,7 @@ test('a killed acquisition owner leaves a reclaimable complete lock', async () =
   }
 })
 
-test('a dead two-link publication crash tail is reclaimed without changing its private sibling', async () => {
+test('a dead two-link publication crash tail is reclaimed without changing its private sibling', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'rta-acquire-dead-link-tail-'))
   const out = join(root, 'ev')
   const lockPath = join(out, '.acquisition-lock')
@@ -441,7 +451,12 @@ test('a dead two-link publication crash tail is reclaimed without changing its p
   const deadPid = await deadProcessId()
   const deadOwner = syntheticLock('44444444-4444-4444-8444-444444444444', deadPid)
   await writeFile(privateTail, deadOwner, { flag: 'wx' })
-  await link(privateTail, lockPath)
+  try {
+    await link(privateTail, lockPath)
+  } catch (error) {
+    if (['EPERM', 'EACCES'].includes(error?.code)) return t.skip(`hard links unavailable: ${error.code}`)
+    throw error
+  }
   const written = await runAcquisition({
     bundle: out,
     expectedAdapterId: 'artifact',
@@ -519,25 +534,42 @@ test('lock acquisition never adopts a replacement published before owner inspect
   assert.equal(await readFile(lockPath, 'utf8'), replacement)
 })
 
-test('lock acquisition rejects an externally hard-linked live owner and can retry', async () => {
+test('lock acquisition rejects an externally hard-linked live owner and can retry', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'rta-acquire-lock-hardlink-'))
   const out = join(root, 'ev')
   const outside = join(root, 'outside-lock-owner.json')
   const lockPath = join(out, '.acquisition-lock')
   const planned = await planAcquisition({ adapterId: 'artifact', request, out })
-  await assert.rejects(
-    () => runAcquisition({
-      bundle: out,
-      expectedAdapterId: 'artifact',
-      expectedPlanSha256: planned.plan_sha256,
-      operatorId: 'linked-owner',
-    }, {
-      lockFaultInjector: async (phase) => {
-        if (phase === 'after-acquisition-lock-published') await link(lockPath, outside)
-      },
-    }),
-    (error) => error?.code === 'ACQUISITION_LOCK_CHANGED',
-  )
+  let linkUnavailableCode = null
+  try {
+    await assert.rejects(
+      () => runAcquisition({
+        bundle: out,
+        expectedAdapterId: 'artifact',
+        expectedPlanSha256: planned.plan_sha256,
+        operatorId: 'linked-owner',
+      }, {
+        lockFaultInjector: async (phase) => {
+          if (phase !== 'after-acquisition-lock-published') return
+          try {
+            await link(lockPath, outside)
+          } catch (error) {
+            if (['EPERM', 'EACCES'].includes(error?.code)) {
+              linkUnavailableCode = error.code
+              throw error
+            }
+            throw error
+          }
+        },
+      }),
+      (error) => (linkUnavailableCode !== null && error?.code === linkUnavailableCode)
+        || error?.code === 'ACQUISITION_LOCK_CHANGED',
+    )
+  } catch (error) {
+    if (linkUnavailableCode !== null) return t.skip(`hard links unavailable: ${linkUnavailableCode}`)
+    throw error
+  }
+  if (linkUnavailableCode !== null) return t.skip(`hard links unavailable: ${linkUnavailableCode}`)
   assert.match(await readFile(outside, 'utf8'), /"pid":\d+/)
   const written = await runAcquisition({
     bundle: out,

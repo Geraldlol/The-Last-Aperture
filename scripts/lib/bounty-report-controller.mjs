@@ -8,6 +8,7 @@ import { sanitizeCapturedRequest } from './bounty-authz-request.mjs'
 
 const SCOPE_FILE = 'scope.json'
 const FINDINGS_FILE = 'authz-findings.json'
+const SCAN_FINDINGS_FILE = 'scan-findings.json'
 const REQUESTS_FILE = 'authz-requests.json'
 const REPORTS_DIR = 'reports'
 
@@ -20,7 +21,8 @@ function slugFor(result, index) {
     }
   })()
   const cleaned = path.replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-|-$/g, '').toLowerCase()
-  const role = String(result.tester_role ?? 'unknown')
+  const actorTag = result.tester_role ?? result.class ?? result.verdict ?? 'unknown'
+  const role = String(actorTag)
     .replace(/[^a-zA-Z0-9]+/g, '-')
     .replace(/^-|-$/g, '')
     .toLowerCase()
@@ -52,13 +54,29 @@ function matchRequest(requests, result) {
 
 export async function draftAuthzReports({
   bundlePath,
-  registry,
+  registry = { roles: [] },
   now,
   env = process.env,
   outDir = REPORTS_DIR,
 }) {
   const scope = JSON.parse(await readFile(join(bundlePath, SCOPE_FILE), 'utf8'))
-  const findings = JSON.parse(await readFile(join(bundlePath, FINDINGS_FILE), 'utf8'))
+  let authzFindings = null
+  let scanFindings = null
+  try {
+    authzFindings = JSON.parse(await readFile(join(bundlePath, FINDINGS_FILE), 'utf8'))
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  try {
+    scanFindings = JSON.parse(await readFile(join(bundlePath, SCAN_FINDINGS_FILE), 'utf8'))
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  if (authzFindings === null && scanFindings === null) {
+    const error = new Error('no authz-findings.json or scan-findings.json found in bundle')
+    error.code = 'ENOENT'
+    throw error
+  }
   let requests = []
   try {
     const stored = JSON.parse(await readFile(join(bundlePath, REQUESTS_FILE), 'utf8'))
@@ -71,16 +89,40 @@ export async function draftAuthzReports({
   // Every credential value the registry can resolve, so the leak check has
   // something concrete to look for rather than trusting the renderer.
   const secrets = []
-  for (const role of registry.roles) {
+  for (const role of registry.roles ?? []) {
     if (role.auth?.kind === 'none') continue
     const value = env[role.auth?.value_env]
     if (typeof value === 'string' && value.length > 0) secrets.push(value)
   }
 
-  const safeResults = findings.results.map((result) => ({
+  const scanRoleId = scanFindings?.adversarial_validation?.role_id ?? null
+  const normalizedPassive = Array.isArray(scanFindings?.passive)
+    ? scanFindings.passive.map((obs) => ({
+      url: obs.url,
+      method: 'GET',
+      status: obs.status,
+      class: 'passive',
+      rule_id: obs.rule_id,
+      label: obs.label,
+      redacted: obs.redacted,
+      verdict: obs.kind === 'secret' ? 'PASSIVE_SECRET_CANDIDATE' : 'PASSIVE_LEAD',
+      rationale: obs.kind === 'secret'
+        ? `High-confidence ${obs.label} pattern (${obs.redacted}) observed in response from ${obs.url}.`
+        : `${obs.label} observed in response from ${obs.url}.`,
+      tester_role: scanRoleId ?? 'anonymous',
+    }))
+    : []
+  const combinedRawResults = [
+    ...(Array.isArray(authzFindings?.results) ? authzFindings.results : []),
+    ...(Array.isArray(scanFindings?.results) ? scanFindings.results : []),
+    ...normalizedPassive,
+  ]
+
+  const safeResults = combinedRawResults.map((result) => ({
     ...result,
+    method: result.method ?? 'GET',
     url: sanitizeCapturedRequest({
-      method: result.method,
+      method: result.method ?? 'GET',
       url: result.url,
       headers: {},
       body: null,
@@ -96,8 +138,8 @@ export async function draftAuthzReports({
 
   const written = []
   for (const [index, result] of reportable.entries()) {
-    const ownerRole = roleOrAnonymous(registry, result.owner_role)
-    const testerRole = roleOrAnonymous(registry, result.tester_role)
+    const ownerRole = result.owner_role ? roleOrAnonymous(registry, result.owner_role) : null
+    const testerRole = roleOrAnonymous(registry, result.tester_role ?? 'anonymous')
     const markdown = renderAuthzReport({
       result,
       scope,
@@ -110,7 +152,12 @@ export async function draftAuthzReports({
     assertNoSecretLeak(markdown, secrets)
     const file = join(directory, `${slugFor(result, index)}.md`)
     await writeFile(file, `${markdown}\n`, 'utf8')
-    written.push({ file, url: result.url, testerRole: result.tester_role })
+    written.push({
+      file,
+      url: result.url,
+      verdict: result.verdict,
+      testerRole: result.tester_role ?? 'anonymous',
+    })
   }
 
   return {

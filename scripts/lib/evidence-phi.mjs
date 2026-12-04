@@ -78,3 +78,36 @@ export function redactToMetadata(value, { maxDepth = DEFAULT_MAX_DEPTH, depth = 
   }
   return scalarMetadata(value)
 }
+
+const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+/**
+ * Metadata-only projection for text-oriented runtime observations.
+ * - `runtime.env-keys` emits only POSIX/shell environment key names matching
+ *   `^[A-Za-z_][A-Za-z0-9_]*$` (stripping `=value` if present and replacing any
+ *   non-key line with `[REDACTED_LINE]`).
+ * - `runtime.read-file`, `runtime.list-directory`, `runtime.process-list`, and
+ *   any other text output emit a structural metadata summary (line count, byte
+ *   length, SHA-256) and never raw non-`KEY=VALUE` text.
+ */
+export function summariseRuntimeText(text, { operationId = null } = {}) {
+  const raw = String(text ?? '')
+  const nonEmptyLines = raw.split(/\r?\n/).filter((line) => line.trim() !== '')
+  if (operationId === 'runtime.env-keys') {
+    return nonEmptyLines
+      .map((line) => {
+        const eq = line.indexOf('=')
+        const candidate = (eq === -1 ? line : line.slice(0, eq)).trim()
+        return ENV_KEY_PATTERN.test(candidate) ? candidate : '[REDACTED_LINE]'
+      })
+      .join('\n')
+  }
+  return JSON.stringify({
+    schema: 'runtime-metadata-summary-v1',
+    operation_id: operationId ?? 'runtime.text',
+    redacted: true,
+    line_count: nonEmptyLines.length,
+    byte_length: Buffer.byteLength(raw, 'utf8'),
+    sha256: createHash('sha256').update(raw, 'utf8').digest('hex'),
+  }, null, 2)
+}

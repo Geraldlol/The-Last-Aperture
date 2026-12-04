@@ -21,25 +21,20 @@ function allow(ruleId) {
 }
 
 function ipv4Octets(host) {
+  if (typeof host !== 'string') return null
   const parts = host.split('.')
   if (parts.length !== 4) return null
+  if (parts.some((part) => !/^\d{1,3}$/.test(part))) return null
   const octets = parts.map((part) => Number.parseInt(part, 10))
-  return octets.some((octet) => !Number.isInteger(octet)) ? null : octets
+  return octets.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255)
+    ? null
+    : octets
 }
 
-function isPrivateTarget(target) {
-  if (METADATA_HOSTS.has(target.host)) return true
-  if (target.hostKind === 'domain') return target.host === 'localhost'
-  if (target.hostKind === 'ipv6') {
-    return target.host === '::1'
-      || target.host === '::'
-      || target.host.startsWith('fe80:')
-      || target.host.startsWith('fc')
-      || target.host.startsWith('fd')
-  }
-  const octets = ipv4Octets(target.host)
+function isPrivateIpv4Octets(octets) {
   if (octets === null) return true
-  const [a, b] = octets
+  const [a, b, c, d] = octets
+  if (METADATA_HOSTS.has(`${a}.${b}.${c}.${d}`)) return true
   if (a === 10 || a === 127 || a === 0) return true
   if (a === 172 && b >= 16 && b <= 31) return true
   if (a === 192 && b === 168) return true
@@ -48,14 +43,107 @@ function isPrivateTarget(target) {
   return false
 }
 
+function parseIpv6Words(rawHost) {
+  if (typeof rawHost !== 'string' || rawHost.length === 0 || rawHost.includes('%')) return null
+  let normalized = rawHost.startsWith('[') && rawHost.endsWith(']')
+    ? rawHost.slice(1, -1).toLowerCase()
+    : rawHost.toLowerCase()
+  if (normalized.includes('.')) {
+    const lastColon = normalized.lastIndexOf(':')
+    if (lastColon === -1) return null
+    const tailOctets = ipv4Octets(normalized.slice(lastColon + 1))
+    if (tailOctets === null) return null
+    const high = ((tailOctets[0] << 8) | tailOctets[1]).toString(16)
+    const low = ((tailOctets[2] << 8) | tailOctets[3]).toString(16)
+    normalized = `${normalized.slice(0, lastColon + 1)}${high}:${low}`
+  }
+  let groups
+  if (normalized.includes('::')) {
+    const halves = normalized.split('::')
+    if (halves.length !== 2) return null
+    const left = halves[0] === '' ? [] : halves[0].split(':')
+    const right = halves[1] === '' ? [] : halves[1].split(':')
+    if (left.length + right.length >= 8) return null
+    const missing = 8 - left.length - right.length
+    groups = [...left, ...Array(missing).fill('0'), ...right]
+  } else {
+    groups = normalized.split(':')
+    if (groups.length !== 8) return null
+  }
+  if (groups.some((group) => !/^[0-9a-f]{1,4}$/.test(group))) return null
+  return groups.map((group) => Number.parseInt(group, 16))
+}
+
+function isPrivateIpv6(host) {
+  if (
+    host === '::1'
+    || host === '::'
+    || host.startsWith('fe80:')
+    || host.startsWith('fc')
+    || host.startsWith('fd')
+  ) {
+    return true
+  }
+  const words = parseIpv6Words(host)
+  if (words === null) return true
+  const [w0, w1, w2, w3, w4, w5, w6, w7] = words
+  const firstSixZero = w0 === 0 && w1 === 0 && w2 === 0 && w3 === 0 && w4 === 0 && w5 === 0
+  if (firstSixZero && w6 === 0 && (w7 === 0 || w7 === 1)) return true
+  if ((w0 & 0xffc0) === 0xfe80) return true
+  if ((w0 & 0xfe00) === 0xfc00) return true
+  if (w0 === 0x0064 && w1 === 0xff9b && w2 === 0x0001) return true
+  const embeddedIpv4 = [w6 >> 8, w6 & 0xff, w7 >> 8, w7 & 0xff]
+  // IPv4-mapped ::ffff:0:0/96
+  if (w0 === 0 && w1 === 0 && w2 === 0 && w3 === 0 && w4 === 0 && w5 === 0xffff) {
+    return isPrivateIpv4Octets(embeddedIpv4)
+  }
+  // IPv4-compatible ::/96
+  if (firstSixZero) {
+    return isPrivateIpv4Octets(embeddedIpv4)
+  }
+  // SIIT IPv4-translated ::ffff:0:0:0/96
+  if (w0 === 0 && w1 === 0 && w2 === 0 && w3 === 0 && w4 === 0xffff && w5 === 0) {
+    return isPrivateIpv4Octets(embeddedIpv4)
+  }
+  // RFC 6052 Well-Known NAT64 64:ff9b::/96
+  if (w0 === 0x0064 && w1 === 0xff9b && w2 === 0 && w3 === 0 && w4 === 0 && w5 === 0) {
+    return isPrivateIpv4Octets(embeddedIpv4)
+  }
+  // 6to4 2002::/16
+  if (w0 === 0x2002) {
+    return isPrivateIpv4Octets([w1 >> 8, w1 & 0xff, w2 >> 8, w2 & 0xff])
+  }
+  return false
+}
+
+export function isPrivateTarget(target) {
+  if (METADATA_HOSTS.has(target.host)) return true
+  if (target.hostKind === 'domain') return target.host === 'localhost'
+  if (target.hostKind === 'ipv6') {
+    return isPrivateIpv6(target.host)
+  }
+  return isPrivateIpv4Octets(ipv4Octets(target.host))
+}
+
 function hostMatches(rule, target) {
+  const ruleHost = rule.host
+  if (typeof ruleHost !== 'string') {
+    throw new TypeError('rule host must be a string')
+  }
   if (rule.host_kind === 'ip') {
-    return target.hostKind !== 'domain' && target.host === rule.host
+    if (target.hostKind === 'domain') return false
+    if (target.host === ruleHost) return true
+    if (target.hostKind === 'ipv6') {
+      const left = parseIpv6Words(target.host)
+      const right = parseIpv6Words(ruleHost)
+      return left !== null && right !== null && left.every((word, idx) => word === right[idx])
+    }
+    return false
   }
   if (target.hostKind !== 'domain') return false
-  if (rule.host_kind === 'exact') return target.host === rule.host
+  if (rule.host_kind === 'exact') return target.host === ruleHost
   if (rule.host_kind === 'wildcard') {
-    return target.host !== rule.host && target.host.endsWith(`.${rule.host}`)
+    return target.host !== ruleHost && target.host.endsWith(`.${ruleHost}`)
   }
   return false
 }

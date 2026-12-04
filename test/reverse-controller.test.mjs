@@ -224,7 +224,7 @@ test('imports bounded Burp HTTP-items XML to the shared redacted evidence contra
   }
 })
 
-test('refuses linked input and protocol output replacement', async () => {
+test('refuses linked input and protocol output replacement', async (t) => {
   const files = await fixture()
   try {
     const realDirectory = join(files.root, 'real-input')
@@ -232,7 +232,15 @@ test('refuses linked input and protocol output replacement', async () => {
     await mkdir(realDirectory)
     const realHar = join(realDirectory, 'session.har')
     await writeFile(realHar, JSON.stringify(har()), 'utf8')
-    await symlink(realDirectory, linkedDirectory, process.platform === 'win32' ? 'junction' : 'dir')
+    try {
+      await symlink(realDirectory, linkedDirectory, process.platform === 'win32' ? 'junction' : 'dir')
+    } catch (error) {
+      if (['EPERM', 'EACCES'].includes(error?.code)) {
+        t.skip('sandbox disallows junction/symlink creation in temporary directory')
+        return
+      }
+      throw error
+    }
     await assert.rejects(
       importHarFile({
         harPath: join(linkedDirectory, 'session.har'),

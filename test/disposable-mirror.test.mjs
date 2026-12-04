@@ -130,10 +130,18 @@ test('materializeFiles refuses a path escaping the mirror', async () => {
   )
 })
 
-test('materializeFiles refuses a copied directory symlink before writing outside the mirror', async () => {
+test('materializeFiles refuses a copied directory symlink before writing outside the mirror', async (t) => {
   const mirror = mkdtempSync(join(tmpdir(), 'rta-symlink-mirror-'))
   const outside = mkdtempSync(join(tmpdir(), 'rta-symlink-outside-'))
-  symlinkSync(outside, join(mirror, 'test'), 'junction')
+  try {
+    symlinkSync(outside, join(mirror, 'test'), 'junction')
+  } catch (error) {
+    if (error?.code === 'EPERM' || error?.code === 'EACCES') {
+      t.skip('creating a directory junction is unavailable in this environment')
+      return
+    }
+    throw error
+  }
   await assert.rejects(
     () => materializeFiles(mirror, [
       { path: 'test/security/escape.test.mjs', contents: 'outside\n' },

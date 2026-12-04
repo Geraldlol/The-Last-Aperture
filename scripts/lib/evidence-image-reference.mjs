@@ -1,6 +1,7 @@
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/
 const HOST_PATTERN = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:[0-9]{1,5})?$/
 const REPOSITORY_PATTERN = /^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$/
+const TAG_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/
 const CREDENTIAL_REF_PATTERN = /^(?:env|file|keychain|vault):[A-Za-z0-9._/-]{1,256}$/
 
 const CREDENTIAL_VALUE_PATTERNS = [
@@ -35,14 +36,15 @@ export function parsePinnedImageReference(value) {
   const first = slash === -1 ? '' : name.slice(0, slash)
   const looksLikeHost = first.includes('.') || first.includes(':') || first === 'localhost'
   const registry = looksLikeHost ? first : 'docker.io'
-  const repository = looksLikeHost ? name.slice(slash + 1) : name
-
-  // A tag would sit in the repository half; catching it here rather than by
-  // scanning the whole reference keeps a registry port (host:5000) legal.
-  if (repository.includes(':')) {
-    throw new Error(
-      `a digest-pinned reference carries no tag; drop the tag from ${name}`,
-    )
+  const rawRepository = looksLikeHost ? name.slice(slash + 1) : name
+  let repository = rawRepository
+  const colon = rawRepository.indexOf(':')
+  if (colon !== -1) {
+    const tag = rawRepository.slice(colon + 1)
+    if (tag.includes(':') || !TAG_PATTERN.test(tag)) {
+      throw new Error(`invalid image tag in digest-pinned reference: ${name}`)
+    }
+    repository = rawRepository.slice(0, colon)
   }
   if (!HOST_PATTERN.test(registry)) throw new Error(`invalid registry host: ${registry}`)
   if (!REPOSITORY_PATTERN.test(repository)) throw new Error(`invalid repository name: ${repository}`)

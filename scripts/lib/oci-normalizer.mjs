@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { gunzipSync } from 'node:zlib'
+import { gunzipSync, zstdDecompressSync } from 'node:zlib'
 import { compareCanonicalStrings } from './canonical-order.mjs'
 
 export const DEFAULT_NORMALIZER_LIMITS = Object.freeze({
@@ -38,7 +38,70 @@ const TYPE_BY_FLAG = new Map([
   ['K', 'gnu-long-link'],
 ])
 
-const UNSUPPORTED_METADATA_FLAGS = new Set(['x', 'g', 'L', 'K'])
+const METADATA_HEADER_FLAGS = new Set(['x', 'g', 'L', 'K'])
+const OUTER_CONTROL_PATHS = new Set(['index.json', 'oci-layout', 'manifest.json'])
+
+function parsePaxRecords(bytes) {
+  const records = Object.create(null)
+  if (bytes.length === 0) {
+    throw new RangeError('PAX extended header payload is empty')
+  }
+  let cursor = 0
+  while (cursor < bytes.length) {
+    const spaceIndex = bytes.indexOf(0x20, cursor)
+    if (spaceIndex <= cursor) {
+      throw new RangeError('PAX extended header record is missing its decimal byte length')
+    }
+    const lengthText = bytes.subarray(cursor, spaceIndex).toString('ascii')
+    if (!/^[1-9][0-9]*$/.test(lengthText)) {
+      throw new RangeError(`PAX extended header record has invalid length: ${lengthText}`)
+    }
+    const recordLength = Number.parseInt(lengthText, 10)
+    if (
+      !Number.isSafeInteger(recordLength)
+      || recordLength <= (spaceIndex - cursor) + 2
+      || cursor + recordLength > bytes.length
+    ) {
+      throw new RangeError('PAX extended header record length is out of bounds')
+    }
+    const recordEnd = cursor + recordLength
+    if (bytes[recordEnd - 1] !== 0x0a) {
+      throw new RangeError('PAX extended header record is missing trailing newline')
+    }
+    const body = bytes.subarray(spaceIndex + 1, recordEnd - 1).toString('utf8')
+    const eqIndex = body.indexOf('=')
+    if (eqIndex <= 0) {
+      throw new RangeError('PAX extended header record is missing key=value separator')
+    }
+    const key = body.slice(0, eqIndex)
+    const value = body.slice(eqIndex + 1)
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      throw new RangeError(`PAX extended header key is forbidden: ${key}`)
+    }
+    records[key] = value
+    cursor = recordEnd
+  }
+  return records
+}
+
+function applyPaxOverrides(target, overrides) {
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === '') {
+      delete target[key]
+    } else {
+      target[key] = value
+    }
+  }
+}
+
+function parseGnuLongText(bytes, label) {
+  const nulIndex = bytes.indexOf(0)
+  const text = bytes.subarray(0, nulIndex === -1 ? bytes.length : nulIndex).toString('utf8')
+  if (text === '') {
+    throw new RangeError(`GNU ${label} metadata payload is empty`)
+  }
+  return text
+}
 
 function sha256(bytes) {
   return createHash('sha256').update(bytes).digest('hex')
@@ -288,7 +351,14 @@ export function readTarEntries(buffer, limits = DEFAULT_NORMALIZER_LIMITS, optio
     throw new TypeError('consumeEntry must be a function')
   }
   const entries = []
-  const seenPaths = new Set()
+  const entryIndexByPath = new Map()
+  const rejectDuplicatePaths = options.rejectDuplicatePaths instanceof Set
+    ? options.rejectDuplicatePaths
+    : null
+  const globalPax = Object.create(null)
+  let nextPax = null
+  let nextGnuLongName = null
+  let nextGnuLongLink = null
   let offset = 0
   let totalBytes = 0
   while (offset + BLOCK <= buffer.length) {
@@ -312,16 +382,89 @@ export function readTarEntries(buffer, limits = DEFAULT_NORMALIZER_LIMITS, optio
 
     const prefix = readString(header, 345, 155)
     const name = readString(header, 0, 100)
-    const path = assertContainedPath(prefix ? `${prefix}/${name}` : name)
-    const size = readTarNumber(header, 124, 12)
+    const headerSize = readTarNumber(header, 124, 12)
     const flag = String.fromCharCode(header[156])
     const type = TYPE_BY_FLAG.get(flag) ?? 'other'
 
-    if (UNSUPPORTED_METADATA_FLAGS.has(flag)) {
-      throw new RangeError(
-        `archive uses unsupported tar metadata extension ${TYPE_BY_FLAG.get(flag)} at ${path}`,
-      )
+    if (METADATA_HEADER_FLAGS.has(flag)) {
+      if (headerSize > maxEntryBytes) {
+        throw new RangeError(
+          `archive metadata header is ${headerSize} bytes, above the bounded limit of ${maxEntryBytes} bytes`,
+        )
+      }
+      if (headerSize > limits.maxTotalBytes - totalBytes) {
+        throw new RangeError(`archive exceeds the bounded limit of ${limits.maxTotalBytes} bytes`)
+      }
+      totalBytes += headerSize
+      const metaOffset = offset + BLOCK
+      const metaPaddedEnd = metaOffset + Math.ceil(headerSize / BLOCK) * BLOCK
+      if (metaOffset + headerSize > buffer.length || metaPaddedEnd > buffer.length) {
+        throw new RangeError(
+          `archive metadata header declares ${headerSize} bytes beyond the available archive payload`,
+        )
+      }
+      const metaPayload = buffer.subarray(metaOffset, metaOffset + headerSize)
+      if (flag === 'g') {
+        applyPaxOverrides(globalPax, parsePaxRecords(metaPayload))
+      } else if (flag === 'x') {
+        nextPax ??= Object.create(null)
+        applyPaxOverrides(nextPax, parsePaxRecords(metaPayload))
+      } else if (flag === 'L') {
+        nextGnuLongName = parseGnuLongText(metaPayload, 'long-name')
+      } else if (flag === 'K') {
+        nextGnuLongLink = parseGnuLongText(metaPayload, 'long-link')
+      }
+      offset = metaPaddedEnd
+      continue
     }
+
+    const effectivePax = Object.assign(Object.create(null), globalPax)
+    if (nextPax !== null) {
+      applyPaxOverrides(effectivePax, nextPax)
+    }
+
+    const rawPath = effectivePax.path !== undefined
+      ? effectivePax.path
+      : nextGnuLongName !== null
+        ? nextGnuLongName
+        : (prefix ? `${prefix}/${name}` : name)
+    const rawLinkTarget = effectivePax.linkpath !== undefined
+      ? effectivePax.linkpath
+      : nextGnuLongLink !== null
+        ? nextGnuLongLink
+        : readString(header, 157, 100)
+
+    let size = headerSize
+    if (effectivePax.size !== undefined) {
+      if (!/^[0-9]+$/.test(effectivePax.size)) {
+        throw new RangeError(`PAX size override is invalid: ${effectivePax.size}`)
+      }
+      const parsedSize = Number.parseInt(effectivePax.size, 10)
+      if (!Number.isSafeInteger(parsedSize) || parsedSize < 0) {
+        throw new RangeError(`PAX size override is outside the safe integer range: ${effectivePax.size}`)
+      }
+      size = parsedSize
+    }
+
+    let mtime = readTarNumber(header, 136, 12, { allowNegative: true })
+    if (effectivePax.mtime !== undefined) {
+      const mtimeMatch = /^(-?[0-9]+)(?:\.[0-9]+)?$/.exec(effectivePax.mtime)
+      if (!mtimeMatch) {
+        throw new RangeError(`PAX mtime override is invalid: ${effectivePax.mtime}`)
+      }
+      const parsedMtime = Number.parseInt(mtimeMatch[1], 10)
+      if (!Number.isSafeInteger(parsedMtime)) {
+        throw new RangeError(`PAX mtime override is outside the safe integer range: ${effectivePax.mtime}`)
+      }
+      mtime = parsedMtime
+    }
+
+    nextPax = null
+    nextGnuLongName = null
+    nextGnuLongLink = null
+
+    const path = assertContainedPath(rawPath)
+
     if (type !== 'directory' && (path === '.' || path.endsWith('/'))) {
       throw new RangeError(`archive non-directory entry has a directory-shaped path: ${path}`)
     }
@@ -332,12 +475,12 @@ export function readTarEntries(buffer, limits = DEFAULT_NORMALIZER_LIMITS, optio
       throw new RangeError(`archive directory entry carries ${size} content bytes at ${path}`)
     }
 
-    if (seenPaths.has(path)) {
+    const existingIndex = entryIndexByPath.get(path)
+    if (existingIndex !== undefined && rejectDuplicatePaths?.has(path)) {
       throw new RangeError(`archive contains duplicate normalized path: ${path}`)
     }
-    seenPaths.add(path)
 
-    if (entries.length + 1 > limits.maxEntries) {
+    if (existingIndex === undefined && entries.length + 1 > limits.maxEntries) {
       throw new RangeError(`archive exceeds the bounded limit of ${limits.maxEntries} entries`)
     }
     if (size > maxEntryBytes) {
@@ -358,19 +501,28 @@ export function readTarEntries(buffer, limits = DEFAULT_NORMALIZER_LIMITS, optio
         `archive entry ${path} declares ${size} bytes beyond the available archive payload`,
       )
     }
-    entries.push({
+    const entryRecord = {
       path,
       mode: readOctal(header, 100, 8) & 0o7777,
       size,
-      mtime: readTarNumber(header, 136, 12, { allowNegative: true }),
+      mtime,
       type,
-      link_target: readString(header, 157, 100),
+      link_target: rawLinkTarget,
       offset: contentOffset,
-    })
+    }
+    if (existingIndex !== undefined) {
+      entries[existingIndex] = entryRecord
+    } else {
+      entryIndexByPath.set(path, entries.length)
+      entries.push(entryRecord)
+    }
     offset = paddedEnd
   }
   if (offset !== buffer.length) {
     throw new RangeError('archive contains a partial trailing block without a complete tar header')
+  }
+  if (nextPax !== null || nextGnuLongName !== null || nextGnuLongLink !== null) {
+    throw new RangeError('archive ends with unconsumed tar metadata extension header')
   }
   return entries
 }
@@ -379,13 +531,27 @@ export function readTarEntryBytes(buffer, entry) {
   return buffer.subarray(entry.offset, entry.offset + entry.size)
 }
 
+function isGzipMagic(bytes) {
+  return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b
+}
+
+function isZstdMagic(bytes) {
+  return bytes.length >= 4
+    && bytes[0] === 0x28
+    && bytes[1] === 0xb5
+    && bytes[2] === 0x2f
+    && bytes[3] === 0xfd
+}
+
 function decompressIfGzipped(bytes, limits, resources, label = 'archive') {
   if (bytes.length > limits.maxArchiveBytes) {
     throw new RangeError(
       `archive is ${bytes.length} bytes, above the bounded limit of ${limits.maxArchiveBytes} bytes`,
     )
   }
-  if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+  const gzip = isGzipMagic(bytes)
+  const zstd = !gzip && isZstdMagic(bytes)
+  if (gzip || zstd) {
     const remaining = limits.maxInflatedBytes - resources.inflatedBytes
     try {
       if (remaining < 1) {
@@ -393,13 +559,19 @@ function decompressIfGzipped(bytes, limits, resources, label = 'archive') {
           `${label} would cross the aggregate inflation limit of ${limits.maxInflatedBytes} bytes`,
         )
       }
-      const decoded = gunzipSync(bytes, { maxOutputLength: Math.min(limits.maxArchiveBytes, remaining) })
+      if (zstd && typeof zstdDecompressSync !== 'function') {
+        throw new Error('zstd decompression is not available in this Node.js runtime')
+      }
+      const maxOutputLength = Math.min(limits.maxArchiveBytes, remaining)
+      const decoded = gzip
+        ? gunzipSync(bytes, { maxOutputLength })
+        : zstdDecompressSync(bytes, { maxOutputLength })
       resources.consumeInflated(decoded.length, label)
       return decoded
     } catch (error) {
-      // gunzipSync exposes no exact produced-byte count when it rejects. Treat
-      // the remaining campaign budget as spent so many distinct corrupt gzip
-      // members cannot each consume the same unrecorded decompression work.
+      // gunzipSync / zstdDecompressSync expose no exact produced-byte count when
+      // they reject. Treat the remaining campaign budget as spent so many distinct
+      // corrupt compressed members cannot each consume unrecorded decompression work.
       resources.exhaustInflated()
       if (error?.code === 'ERR_BUFFER_TOO_LARGE') {
         if (remaining < limits.maxArchiveBytes) {
@@ -968,6 +1140,7 @@ export function normalizeOciArchive(buffer, limits = DEFAULT_NORMALIZER_LIMITS) 
   try {
     entries = readTarEntries(archive, effectiveLimits, {
       maxEntryBytes: effectiveLimits.maxTotalBytes,
+      rejectDuplicatePaths: OUTER_CONTROL_PATHS,
       consumeEntry: () => resources.consumeEntries(1, 'outer archive'),
     })
   } catch (error) {

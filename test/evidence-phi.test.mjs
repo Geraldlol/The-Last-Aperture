@@ -5,6 +5,7 @@ import {
   PHI_SCOPES,
   redactToMetadata,
   resolvePhiPolicy,
+  summariseRuntimeText,
 } from '../scripts/lib/evidence-phi.mjs'
 
 test('an attested absence of PHI captures everything with no marking', () => {
@@ -96,4 +97,58 @@ test('redaction is bounded and cannot be made to recurse forever', () => {
   }
   assert.doesNotThrow(() => redactToMetadata(deep, { maxDepth: 8 }))
   assert.equal(JSON.stringify(redactToMetadata(deep, { maxDepth: 8 })).includes('[depth]'), true)
+})
+
+test('summariseRuntimeText emits only env key names for runtime.env-keys and redacts non-key lines', () => {
+  const input = [
+    'DB_PASSWORD=hunter2',
+    'PATIENT_EXPORT=Rosa Lee',
+    '{"patient_ssn":"123-45-6789"}',
+    'api_key: sk-live-secret-token',
+    'PATH=/usr/local/bin:/usr/bin',
+  ].join('\n')
+  const summary = summariseRuntimeText(input, { operationId: 'runtime.env-keys' })
+  assert.deepEqual(summary.split('\n'), [
+    'DB_PASSWORD',
+    'PATIENT_EXPORT',
+    '[REDACTED_LINE]',
+    '[REDACTED_LINE]',
+    'PATH',
+  ])
+  assert.equal(summary.includes('hunter2'), false)
+  assert.equal(summary.includes('Rosa Lee'), false)
+  assert.equal(summary.includes('123-45-6789'), false)
+  assert.equal(summary.includes('sk-live-secret-token'), false)
+})
+
+test('summariseRuntimeText emits structural summaries and never leaks JSON, YAML, CSV, XML, logs, or CLI secrets', () => {
+  const samples = [
+    ['runtime.read-file', '{"patient":"Rosa Lee","ssn":"123-45-6789","token":"eyJhbGciOi"}'],
+    ['runtime.read-file', 'database:\n  password: supersecretpassword\n  patient_mrn: MRN-998877\n'],
+    ['runtime.read-file', 'Rosa Lee,123-45-6789,Diagnosis:Hypertension\n'],
+    ['runtime.read-file', '<secret><apiKey>AKIAIOSFODNN7EXAMPLE</apiKey></secret>\n'],
+    ['runtime.list-directory', '-rw------- 1 root root 512 Aug 8 14:22 patient-Rosa-Lee-ssn-123-45-6789.csv\n'],
+    ['runtime.process-list', '  101 ? Ssl 0:04 node server.js --jwt-secret top-secret-signing-key --bearer sk-live-999\n'],
+  ]
+  for (const [operationId, sample] of samples) {
+    const output = summariseRuntimeText(sample, { operationId })
+    const parsed = JSON.parse(output)
+    assert.equal(parsed.redacted, true)
+    assert.equal(parsed.operation_id, operationId)
+    assert.equal(parsed.byte_length, Buffer.byteLength(sample, 'utf8'))
+    assert.match(parsed.sha256, /^[0-9a-f]{64}$/)
+    for (const forbidden of [
+      'Rosa Lee',
+      '123-45-6789',
+      'eyJhbGciOi',
+      'supersecretpassword',
+      'MRN-998877',
+      'Hypertension',
+      'AKIAIOSFODNN7EXAMPLE',
+      'top-secret-signing-key',
+      'sk-live-999',
+    ]) {
+      assert.equal(output.includes(forbidden), false, `${operationId} leaked ${forbidden}`)
+    }
+  }
 })

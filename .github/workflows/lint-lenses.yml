@@ -37,6 +37,27 @@ jobs:
         run: npm run gen:benchmarks -- --check
       - if: matrix.node == '24'
         run: npm run gen:capabilities -- --check
+      - if: matrix.node == '24'
+        run: npm run test:cloud-iac:conformance
+      - if: matrix.node == '24'
+        run: npm run evaluate:source-check
+      - if: matrix.node == '24'
+        run: npm run conformance:bounty-kernel
+
+  verify-windows:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - run: npm run test:source-check
+      - run: npm run test:engagement
+      - run: npm run test:reverse
+      - run: npm run conformance:bounty-kernel
 
   transparency-https-conformance:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'

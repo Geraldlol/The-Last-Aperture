@@ -12,6 +12,7 @@ const HASH = /^[a-f0-9]{64}$/u
 const ID = /^[a-z]+:[a-f0-9]{32}$/u
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u
 const WRITE_METHODS = new Set(['DELETE', 'PATCH', 'POST', 'PUT'])
+const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 const AUTH_PATH = /(?:^|\/)(?:auth|callback|login|logon|oauth|session|signin|signout|sso|token)(?:\/|$)/iu
 const LOGOUT_PATH = /(?:^|\/)(?:logout|signout)(?:\/|$)/iu
 const PAGINATION_PAGE = new Set(['limit', 'offset', 'page', 'pagesize', 'page_size', 'skip', 'take'])
@@ -154,6 +155,9 @@ function sideEffect(entry) {
   if (entry.request.path_action_class === 'OTHER_ACTION' || semantic.includes('OTHER_ACTION')) return { classification: 'UNKNOWN', basis: 'SEMANTIC_ACTION_CLASS' }
   if (entry.request.path_action_class === 'READ_ACTION' || semantic.includes('READ_ACTION')) return { classification: 'READ_CANDIDATE', basis: 'SEMANTIC_ACTION_CLASS' }
   if (WRITE_METHODS.has(entry.request.method)) return { classification: 'WRITE_CANDIDATE', basis: 'HTTP_METHOD_ONLY' }
+  if (READ_METHODS.has(entry.request.method) && entry.request.body.fields.length === 0) {
+    return { classification: 'READ_CANDIDATE', basis: 'HTTP_METHOD_ONLY' }
+  }
   return { classification: 'UNKNOWN', basis: 'UNCLASSIFIED' }
 }
 
@@ -290,7 +294,9 @@ function finishEndpoints(map, entries) {
               ? { classification: 'READ_CANDIDATE', basis: 'SEMANTIC_ACTION_CLASS' }
               : WRITE_METHODS.has(item.method)
                 ? { classification: 'WRITE_CANDIDATE', basis: 'HTTP_METHOD_ONLY' }
-                : { classification: 'UNKNOWN', basis: 'UNCLASSIFIED' }
+                : READ_METHODS.has(item.method) && item.requestFields.size === 0
+                  ? { classification: 'READ_CANDIDATE', basis: 'HTTP_METHOD_ONLY' }
+                  : { classification: 'UNKNOWN', basis: 'UNCLASSIFIED' }
     let retry = 'NOT_OBSERVED'
     for (const reference of item.sequences) {
       const observation = entryBySequence.get(`${reference.capture_id}\n${reference.sequence}`)
@@ -731,7 +737,9 @@ function assertEndpoint(endpoint, pathLiterals, schemaVersion) {
             ? { classification: 'READ_CANDIDATE', basis: 'SEMANTIC_ACTION_CLASS' }
             : WRITE_METHODS.has(endpoint.method)
               ? { classification: 'WRITE_CANDIDATE', basis: 'HTTP_METHOD_ONLY' }
-              : { classification: 'UNKNOWN', basis: 'UNCLASSIFIED' }
+              : !legacy && READ_METHODS.has(endpoint.method) && endpoint.request.fields.length === 0
+                ? { classification: 'READ_CANDIDATE', basis: 'HTTP_METHOD_ONLY' }
+                : { classification: 'UNKNOWN', basis: 'UNCLASSIFIED' }
   if (endpoint.side_effect.classification !== expectedSideEffect.classification || endpoint.side_effect.basis !== expectedSideEffect.basis) fail('native endpoint side effect does not match its observed shape')
   const expectedPagination = pagination(endpoint.request.query_parameters)
   if (endpoint.pagination !== expectedPagination) fail('native endpoint pagination does not match its query shape')

@@ -1591,3 +1591,63 @@ test('an ambiguous rollback is not retried when a safe read verifies restored st
   assert.equal(result.outcome, 'ROLLBACK_VERIFIED_AFTER_FAILURE')
   assert.equal(result.verification.rollback, true)
 })
+
+test('verifyTransientHttpAuthedJsonObservation ignores volatile sibling fields listed in ignore_fields', () => {
+  const beforeDigest = canonicalValueDigest('BEFORE_STATE')
+  const afterDigest = canonicalValueDigest('AFTER_STATE')
+  const observation = {
+    format: 'JSON',
+    json_pointer: '/synthetic_marker',
+    ignore_fields: ['updated_at', 'etag', '/meta/revision'],
+  }
+
+  const beforeObs = verifyTransientHttpAuthedJsonObservation({
+    response: {
+      body: Buffer.from(JSON.stringify({
+        synthetic_marker: 'BEFORE_STATE',
+        stable_sibling: 'keep',
+        updated_at: '2026-08-16T12:00:00.000Z',
+        etag: 'W/"1"',
+        meta: { revision: 1, owner: 'acct-1' },
+      })),
+    },
+    observation,
+    expectedDigest: beforeDigest,
+  })
+  assert.equal(beforeObs.valueMatch, true)
+  assert.equal(beforeObs.contextMatch, true)
+
+  const afterObs = verifyTransientHttpAuthedJsonObservation({
+    response: {
+      body: Buffer.from(JSON.stringify({
+        synthetic_marker: 'AFTER_STATE',
+        stable_sibling: 'keep',
+        updated_at: '2026-08-16T12:00:05.000Z',
+        etag: 'W/"2"',
+        meta: { revision: 2, owner: 'acct-1' },
+      })),
+    },
+    observation,
+    expectedDigest: afterDigest,
+    baselineContextToken: beforeObs.contextToken,
+  })
+  assert.equal(afterObs.valueMatch, true)
+  assert.equal(afterObs.contextMatch, true)
+
+  const driftedObs = verifyTransientHttpAuthedJsonObservation({
+    response: {
+      body: Buffer.from(JSON.stringify({
+        synthetic_marker: 'AFTER_STATE',
+        stable_sibling: 'unexpectedly-mutated',
+        updated_at: '2026-08-16T12:00:09.000Z',
+        etag: 'W/"3"',
+        meta: { revision: 3, owner: 'acct-1' },
+      })),
+    },
+    observation,
+    expectedDigest: afterDigest,
+    baselineContextToken: beforeObs.contextToken,
+  })
+  assert.equal(driftedObs.valueMatch, true)
+  assert.equal(driftedObs.contextMatch, false)
+})

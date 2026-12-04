@@ -175,29 +175,43 @@ test('doctor projects static readiness for every unified host-tool family withou
   for (const id of [
     'engagement-orchestration', 'ghidra-static-reverse', 'frida-typed-reverse',
     'frida-local-reverse', 'web-protocol-reconstruction', 'burp-proxy-history-export',
+    'oci-registry-acquisition',
   ]) assert.equal(report.workflows.find((item) => item.id === id).status, 'STATIC_CHECKS_PASSED', id)
-  assert.equal(report.workflows.find((item) => item.id === 'oci-registry-acquisition').status, 'UNAVAILABLE')
 
   const unconfigured = await inspectReadiness({ projectRoot: root, fileSystem: await fakeRuntimes(root) })
   assert.equal(find(unconfigured, 'frida-executable').status, 'NOT_CONFIGURED')
   assert.equal(unconfigured.workflows.find((item) => item.id === 'frida-typed-reverse').status, 'PREREQUISITES_MISSING')
+  assert.equal(unconfigured.workflows.find((item) => item.id === 'oci-registry-acquisition').status, 'PREREQUISITES_MISSING')
 })
 
-test('doctor does not report hard-linked route tools or assets as ready', async (t) => {
+test('doctor accepts hard-linked package-manager or OS component-store binaries and assets without executing them', async (t) => {
   const root = await fixture(t)
-  const fridaPath = join(root, 'tools/frida.exe')
-  await fs.link(fridaPath, join(root, 'tools/frida-alias.exe'))
-  const exporterPath = join(root, 'scripts/ghidra/LastApertureExport.java')
-  await fs.link(exporterPath, join(root, 'scripts/ghidra/LastApertureExport.alias'))
-
-  const report = await inspectReadiness({
-    projectRoot: root,
-    fileSystem: await fakeRuntimes(root),
-    toolPaths: { frida: fridaPath },
-  })
-  assert.equal(find(report, 'frida-executable').status, 'BLOCKED')
-  assert.equal(find(report, 'ghidra-exporter-source').status, 'BLOCKED')
-  assert.equal(report.workflows.find((item) => item.id === 'frida-typed-reverse').status, 'PREREQUISITES_MISSING')
+  const runtimes = await fakeRuntimes(root)
+  for (const nlink of [2, 2n]) {
+    const fileSystem = {
+      ...runtimes,
+      lstat: async (path) => {
+        const metadata = await runtimes.lstat(path)
+        return (path === runtime.docker || path === runtime.archive || path.endsWith('frida.exe') || path.endsWith('LastApertureExport.java'))
+          ? Object.assign(Object.create(metadata), { nlink })
+          : metadata
+      },
+    }
+    const report = await inspectReadiness({
+      projectRoot: root,
+      workerConfigPath: join(root, 'worker.json'),
+      fileSystem,
+      toolPaths: { frida: join(root, 'tools/frida.exe') },
+    })
+    assert.equal(find(report, 'docker-executable').status, 'PASS')
+    assert.equal(find(report, 'archive-executable').status, 'PASS')
+    assert.equal(find(report, 'frida-executable').status, 'PASS')
+    assert.equal(find(report, 'ghidra-exporter-source').status, 'PASS')
+    assert.equal(find(report, 'runtime-identity').status, 'NOT_CHECKED')
+    for (const id of ['t1-proof', 't2-service-proof', 'frida-typed-reverse']) {
+      assert.equal(report.workflows.find((item) => item.id === id).status, 'STATIC_CHECKS_PASSED')
+    }
+  }
 })
 
 test('doctor does not report an empty shipped route asset as ready', async (t) => {
@@ -465,7 +479,7 @@ test('human readiness output includes recorded environment gaps without implying
   report.bundle_integrity = 'VERIFIED'
   report.root_authenticity = 'UNANCHORED'
   const rendered = renderReadiness(report)
-  assert.match(rendered, /python: source review AVAILABLE; execution UNAVAILABLE/)
+  assert.match(rendered, /python: source review AVAILABLE; execution AVAILABLE_NARROW/)
   assert.match(rendered, /browser: source review AVAILABLE; execution AVAILABLE_NARROW/)
   assert.match(rendered, /database-stack: source review AVAILABLE; execution UNAVAILABLE/)
   assert.match(rendered, /deployment evidence: NOT_ASSESSED/)

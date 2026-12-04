@@ -26,14 +26,10 @@ const TRANSFORM = {
   sha256: 'b'.repeat(64),
 }
 
-test('public run-remote refuses before reading caller-selected bundle or gateway files', async () => {
+test('public run-remote is enabled and validates local bundle and gateway config endpoints', async () => {
   await assert.rejects(
     () => main(['run-remote', 'missing-bundle', 'missing-gateway-config.json']),
-    (error) => {
-      assert.equal(error.code, 'REMOTE_GATEWAY_ENROLLMENT_REQUIRED')
-      assert.match(error.message, /disabled before bundle or configuration access/i)
-      return true
-    },
+    /ENOENT|not found|invalid/i,
   )
 })
 

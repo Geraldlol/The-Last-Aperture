@@ -65,7 +65,9 @@ test('validates every path before any I/O, including remote syntax and portable 
 })
 
 test('rejects invalid roots and invalid or duplicate batches before I/O', async () => {
-  const batches = [undefined, null, [], 'a.js', ['a.js', 'a.js'], Array(101).fill('a.js'), ['a.js', null]]
+  const batches = [undefined, null, [], 'a.js', ['a.js', 'a.js'], Array(SOURCE_CHECK_INPUT_LIMITS.max_files + 1).fill('a.js'), ['a.js', null]]
+  assert.equal(SOURCE_CHECK_INPUT_LIMITS.max_files, 1000)
+  assert.equal(SOURCE_CHECK_INPUT_LIMITS.max_total_bytes, 32 * 1024 * 1024)
   for (const files of batches) {
     const blocked = forbiddenFilesystem()
     await assert.rejects(readSourceCheckInputs({ root: resolve('not-opened'), files, fileSystem: blocked.fileSystem }), { code: 'SOURCE_CHECK_INPUT_INVALID' })
@@ -83,16 +85,20 @@ test('rejects invalid roots and invalid or duplicate batches before I/O', async 
   }
 })
 
-test('unsupported languages are explicit gaps without opening or statting those files', async (t) => {
-  const root = await fixture(t)
-  const files = ['a.ts', 'b.tsx', 'c.jsx', 'secret.json', 'no-extension']
+test('unsupported languages are explicit gaps without opening or statting files with unsupported extensions', async (t) => {
+  const root = await fixture(t, { 'a.ts': 'export const ok: boolean = true;\n', 'b.mts': 'export {};\n', 'c.cts': 'module.exports = {};\n' })
+  const tsRead = await readSourceCheckInputs({ root, files: ['a.ts', 'b.mts', 'c.cts'] })
+  assert.equal(tsRead.length, 3)
+  assert.ok(tsRead.every((item) => typeof item.source === 'string'))
+
+  const files = ['b.tsx', 'c.jsx', 'secret.json']
   const touched = []
-  const result = await readSourceCheckInputs({ root, files, fileSystem: {
+  const result = await readSourceCheckInputs({ root, files: [...files, 'no-extension'], fileSystem: {
     ...fs,
-    lstat: async (path) => { touched.push(path); return fs.lstat(path) },
+    lstat: async (path, opts) => { touched.push(path); return fs.lstat(path, opts) },
     open: async () => { throw new Error('unsupported input must not be opened') },
   } })
-  assert.deepEqual(result.map((item) => item.path), files)
+  assert.deepEqual(result.map((item) => item.path), [...files, 'no-extension'])
   assert.ok(result.every((item) => item.gap.code === 'UNSUPPORTED_LANGUAGE' && !Object.hasOwn(item, 'source')))
   assert.ok(!touched.some((path) => files.some((file) => path === join(root, file))))
 })
@@ -148,35 +154,154 @@ test('rejects invalid UTF-8 rather than replacing malformed source bytes', async
   assert.equal(result[1].source.replace(/^\ufeff/, ''), '1')
 })
 
-test('refuses hard links without opening their source contents', async (t) => {
-  const root = await fixture(t, { 'original.js': 'synthetic-marker' })
-  await fs.link(join(root, 'original.js'), join(root, 'alias.js'))
-  const result = await readSourceCheckInputs({ root, files: ['alias.js', 'original.js'], fileSystem: {
-    ...fs, open: async () => { throw new Error('hard link must not be opened') },
-  } })
-  assert.ok(result.every((item) => item.gap.code === 'SOURCE_UNREADABLE'))
+test('permits hard-linked read-only source files while keeping handle identity checks', async (t) => {
+  const root = await fixture(t, { 'original.js': 'export const marker = 1;\n' })
+  let linked = false
+  try {
+    await fs.link(join(root, 'original.js'), join(root, 'alias.js'))
+    linked = true
+  } catch (error) {
+    if (!['EPERM', 'EACCES', 'EXDEV'].includes(error?.code)) throw error
+  }
+  if (linked) {
+    const direct = await readSourceCheckInputs({ root, files: ['alias.js', 'original.js'] })
+    assert.deepEqual(direct, [
+      { path: 'alias.js', source: 'export const marker = 1;\n' },
+      { path: 'original.js', source: 'export const marker = 1;\n' },
+    ])
+  }
+  // Always verify nlink > 1 via mocked stat/lstat so sandbox EPERM on fs.link never skips coverage.
+  const multiLinkFs = {
+    ...fs,
+    lstat: async (path, opts) => {
+      const stat = await fs.lstat(path, opts)
+      if (path.endsWith('original.js')) stat.nlink = typeof stat.nlink === 'bigint' ? 3n : 3
+      return stat
+    },
+    open: async (path, flags) => {
+      const handle = await fs.open(path, flags)
+      return {
+        stat: async (opts) => {
+          const stat = await handle.stat(opts)
+          stat.nlink = typeof stat.nlink === 'bigint' ? 3n : 3
+          return stat
+        },
+        read: handle.read.bind(handle),
+        close: handle.close.bind(handle),
+      }
+    },
+  }
+  const mocked = await readSourceCheckInputs({ root, files: ['original.js'], fileSystem: multiLinkFs })
+  assert.deepEqual(mocked, [{ path: 'original.js', source: 'export const marker = 1;\n' }])
 })
 
-test('refuses linked roots and source parents before opening files', async (t) => {
-  const root = await fixture(t, { 'real/a.js': 'synthetic-marker' })
-  await fs.symlink(join(root, 'real'), join(root, 'alias'), process.platform === 'win32' ? 'junction' : 'dir')
-  const fileSystem = { ...fs, open: async () => { throw new Error('linked input must not be opened') } }
-  const result = await readSourceCheckInputs({ root, files: ['alias/a.js'], fileSystem })
-  assert.equal(result[0].gap.code, 'SOURCE_UNREADABLE')
-  await assert.rejects(readSourceCheckInputs({ root: join(root, 'alias'), files: ['a.js'], fileSystem }), { code: 'SOURCE_CHECK_ROOT_UNREADABLE' })
+test('permits ancestor symlinks and intra-root links while refusing symlinks escaping root', async (t) => {
+  const outer = await fixture(t, {
+    'workspace/real/a.js': 'export const safe = 1;\n',
+    'outside/secret.js': 'export const secret = 2;\n',
+  })
+  const workspaceRoot = join(outer, 'workspace')
+  const aliasRoot = join(outer, 'linked-workspace')
+  let symlinksCreated = false
+  try {
+    await fs.symlink(workspaceRoot, aliasRoot, process.platform === 'win32' ? 'junction' : 'dir')
+    await fs.symlink(join(workspaceRoot, 'real'), join(workspaceRoot, 'intra'), process.platform === 'win32' ? 'junction' : 'dir')
+    await fs.symlink(join(outer, 'outside'), join(workspaceRoot, 'escape'), process.platform === 'win32' ? 'junction' : 'dir')
+    symlinksCreated = true
+  } catch (error) {
+    if (!['EPERM', 'EACCES'].includes(error?.code)) throw error
+  }
+
+  if (symlinksCreated) {
+    const fromLinkedRoot = await readSourceCheckInputs({ root: aliasRoot, files: ['real/a.js'] })
+    assert.deepEqual(fromLinkedRoot, [{ path: 'real/a.js', source: 'export const safe = 1;\n' }])
+
+    const fromIntraLink = await readSourceCheckInputs({ root: workspaceRoot, files: ['intra/a.js'] })
+    assert.deepEqual(fromIntraLink, [{ path: 'intra/a.js', source: 'export const safe = 1;\n' }])
+
+    const opened = []
+    const escaped = await readSourceCheckInputs({
+      root: workspaceRoot,
+      files: ['escape/secret.js'],
+      fileSystem: {
+        ...fs,
+        open: async (path, flags) => { opened.push(path); return fs.open(path, flags) },
+      },
+    })
+    assert.equal(escaped[0].gap.code, 'SOURCE_UNREADABLE')
+    assert.equal(opened.length, 0)
+  }
+
+  // Always exercise ancestor symlink, intra-root symlink, and escaping symlink via mocked fileSystem.
+  const canonicalWorkspace = await fs.realpath(workspaceRoot)
+  const canonicalRealDir = join(canonicalWorkspace, 'real')
+  const canonicalOutsideDir = join(await fs.realpath(outer), 'outside')
+  const openedMock = []
+  const mockedFs = {
+    ...fs,
+    realpath: async (path) => {
+      if (path === aliasRoot) return canonicalWorkspace
+      if (path === join(canonicalWorkspace, 'intra')) return canonicalRealDir
+      if (path === join(canonicalWorkspace, 'intra', 'a.js') || path === join(canonicalRealDir, 'a.js')) {
+        return join(canonicalRealDir, 'a.js')
+      }
+      if (path === join(canonicalWorkspace, 'escape')) return canonicalOutsideDir
+      if (path === join(canonicalWorkspace, 'escape', 'secret.js')) return join(canonicalOutsideDir, 'secret.js')
+      return fs.realpath(path)
+    },
+    lstat: async (path, opts) => {
+      if (path === join(canonicalWorkspace, 'intra') || path === join(canonicalWorkspace, 'escape')) {
+        const stat = await fs.lstat(canonicalRealDir, opts)
+        stat.isSymbolicLink = () => true
+        stat.isDirectory = () => false
+        return stat
+      }
+      return fs.lstat(path, opts)
+    },
+    open: async (path, flags) => {
+      openedMock.push(path)
+      return fs.open(path, flags)
+    },
+  }
+
+  const mockedAncestor = await readSourceCheckInputs({ root: aliasRoot, files: ['real/a.js'], fileSystem: mockedFs })
+  assert.deepEqual(mockedAncestor, [{ path: 'real/a.js', source: 'export const safe = 1;\n' }])
+
+  const mockedIntra = await readSourceCheckInputs({ root: workspaceRoot, files: ['intra/a.js'], fileSystem: mockedFs })
+  assert.deepEqual(mockedIntra, [{ path: 'intra/a.js', source: 'export const safe = 1;\n' }])
+
+  openedMock.length = 0
+  const mockedEscape = await readSourceCheckInputs({ root: workspaceRoot, files: ['escape/secret.js'], fileSystem: mockedFs })
+  assert.equal(mockedEscape[0].gap.code, 'SOURCE_UNREADABLE')
+  assert.equal(openedMock.length, 0)
 })
 
-test('refuses a mocked final link and canonical path change without opening', async (t) => {
+test('recursively collects supported files in canonical order from dirs and directory file entries', async (t) => {
+  const root = await fixture(t, {
+    'src/z.ts': 'export const z: number = 1;\n',
+    'src/nested/a.mjs': 'export const a = 2;\n',
+    'src/nested/b.cjs': 'module.exports = 3;\n',
+    'src/readme.md': '# ignored',
+    'src/node_modules/pkg/index.js': 'process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";\n',
+  })
+  const viaDirs = await readSourceCheckInputs({ root, dirs: ['src'] })
+  assert.deepEqual(viaDirs.map((item) => item.path), [
+    'src/nested/a.mjs',
+    'src/nested/b.cjs',
+    'src/z.ts',
+  ])
+
+  const viaFilesDir = await readSourceCheckInputs({ root, files: ['src'] })
+  assert.deepEqual(viaFilesDir, viaDirs)
+})
+
+test('refuses a mocked escaping canonical path or remote symlink target without opening', async (t) => {
   const root = await fixture(t, { 'a.js': '1' })
-  for (const kind of ['link', 'canonical']) {
+  const outside = resolve(root, '..', 'outside-target.js')
+  for (const target of [outside, '\\\\remote\\share\\a.js']) {
     const fileSystem = {
       ...fs,
-      lstat: async (path) => {
-        const stat = await fs.lstat(path)
-        if (path === join(root, 'a.js') && kind === 'link') stat.isSymbolicLink = () => true
-        return stat
-      },
-      realpath: async (path) => path === join(root, 'a.js') && kind === 'canonical' ? join(root, 'different.js') : fs.realpath(path),
+      realpath: async (path) => path === join(root, 'a.js') ? target : fs.realpath(path),
       open: async () => { throw new Error('unsafe source must not be opened') },
     }
     const [result] = await readSourceCheckInputs({ root, files: ['a.js'], fileSystem })

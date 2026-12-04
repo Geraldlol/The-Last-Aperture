@@ -359,7 +359,8 @@ export async function generateNativeConnectorPackage({ contractPath, outPath, pa
 
 export async function verifyGeneratedConnectorPackage({ packagePath, expectedManifestSha256 } = {}) {
   const packageDirectory = normalizedPath(packagePath, 'connector package')
-  if (typeof expectedManifestSha256 !== 'string' || !SHA256.test(expectedManifestSha256)) {
+  const hasExpectedDigest = expectedManifestSha256 !== undefined && expectedManifestSha256 !== null
+  if (hasExpectedDigest && (typeof expectedManifestSha256 !== 'string' || !SHA256.test(expectedManifestSha256))) {
     fail('CONNECTOR_MANIFEST_DIGEST_INVALID', 'expected manifest digest must be one lowercase SHA-256 value')
   }
   const directoryBefore = await assertDirectLocalPath(packageDirectory, 'connector package', 'directory')
@@ -369,7 +370,8 @@ export async function verifyGeneratedConnectorPackage({ packagePath, expectedMan
   }
   const manifestPath = join(packageDirectory, 'manifest.json')
   const manifestBytes = await readStablePackageFile(manifestPath, 'connector manifest')
-  if (sha256(manifestBytes) !== expectedManifestSha256) {
+  const actualManifestSha256 = sha256(manifestBytes)
+  if (hasExpectedDigest && actualManifestSha256 !== expectedManifestSha256) {
     fail('CONNECTOR_MANIFEST_DIGEST_MISMATCH', 'connector manifest does not match the externally retained digest')
   }
   let manifest
@@ -395,7 +397,7 @@ export async function verifyGeneratedConnectorPackage({ packagePath, expectedMan
     status: 'SUCCEEDED',
     output_path: packageDirectory,
     manifest_path: manifestPath,
-    manifest_sha256: expectedManifestSha256,
+    manifest_sha256: actualManifestSha256,
     content_sha256: manifest.content_sha256,
     contract_id: manifest.contract_id,
     contract_sha256: manifest.contract_sha256,

@@ -29,6 +29,20 @@ const GRANT = 'a'.repeat(64)
 const AUTHORIZATION_BINDING = 'b'.repeat(64)
 const NOW = new Date('2026-08-17T12:00:00.000Z')
 
+async function tryHardLinkOrSkip(t, existingPath, newPath, cleanup) {
+  try {
+    await link(existingPath, newPath)
+    return true
+  } catch (error) {
+    if (['EPERM', 'EACCES'].includes(error?.code)) {
+      await cleanup?.()
+      t.skip('this host sandbox does not allow creating test hard links in %TEMP%')
+      return false
+    }
+    throw error
+  }
+}
+
 test('Win32 ledger publication uses a real create-only write-through move', {
   skip: process.platform !== 'win32',
 }, async (t) => {
@@ -127,10 +141,14 @@ test('campaign stop inspection rejects a non-controller hard-link alias', async 
     operatorId: 'example-security-operator',
     now: () => NOW,
   })
-  await link(
+  if (!(await tryHardLinkOrSkip(
+    t,
     join(directory, '.http-authed-campaign-stop.json'),
     join(directory, '.http-authed-campaign-stop.json.tmp-not-a-controller-publication'),
-  )
+    () => ledger.close(),
+  ))) {
+    return
+  }
   await assert.rejects(
     ledger.observeStopRequest(),
     (error) => error.code === 'HTTP_AUTHED_LEDGER_FILE_UNSAFE',
@@ -161,7 +179,9 @@ test('campaign stop inspection retries a valid publication link-count transition
     requested_at: NOW.toISOString(),
     reason_code: 'OPERATOR_REQUESTED',
   }))
-  await link(temporaryPath, targetPath)
+  if (!(await tryHardLinkOrSkip(t, temporaryPath, targetPath, () => ledger.close()))) {
+    return
+  }
 
   assert.equal(await ledger.observeStopRequest(), true)
   assert.equal(temporaryRemoved, true)
@@ -231,7 +251,9 @@ test('ledger reopen reconciles a fully published stop marker temporary', async (
     requested_at: NOW.toISOString(),
     reason_code: 'OPERATOR_REQUESTED',
   }))
-  await link(temporaryPath, targetPath)
+  if (!(await tryHardLinkOrSkip(t, temporaryPath, targetPath))) {
+    return
+  }
 
   const reopened = await openLedger(directory, { initialize: false })
   assert.equal(await reopened.observeStopRequest(), true)
@@ -258,7 +280,9 @@ test('ledger reopen does not delete a live stop publisher temporary before link'
 
   const reopened = await openLedger(directory, { initialize: false })
   assert.equal((await readdir(directory)).includes(temporaryName), true)
-  await link(temporaryPath, targetPath)
+  if (!(await tryHardLinkOrSkip(t, temporaryPath, targetPath, () => reopened.close()))) {
+    return
+  }
   assert.equal(await reopened.observeStopRequest(), true)
   assert.equal(reopened.snapshot().stopped, true)
   await reopened.close()

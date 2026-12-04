@@ -715,6 +715,22 @@ test('operator stop and current revocation callbacks fail closed before live dis
     assert.deepEqual(result.stop_reasons, [scenario.expectedReason])
     assert.equal(dispatches, 0)
   }
+
+  for (const locator of ['http://localhost:8080/health', 'https://localhost:8443/api']) {
+    const localhostPlan = exactPlan({ targetKind: 'local_service' })
+    localhostPlan.target.locator = locator
+    let localhostDispatches = 0
+    const result = await executeAdversarialCampaign({
+      ...runtimeOptions(localhostPlan),
+      scopeAuthorize: undefined,
+      dispatch: async () => {
+        localhostDispatches += 1
+        return { status: 'OBSERVED', output_bytes: 1, escalation_triggers: [] }
+      },
+    })
+    assert.equal(result.status, 'COMPLETED', locator)
+    assert.equal(localhostDispatches, 2, locator)
+  }
 })
 
 test('a live crafted plan without exact current authorization performs zero dispatch', async () => {
@@ -1705,6 +1721,22 @@ test('local and repository execution labels cannot disguise remote target locato
     )
     assert.equal(dispatches, 0)
   }
+
+  for (const locator of ['http://localhost:8080/health', 'https://localhost:8443/api']) {
+    const localhostPlan = exactPlan({ targetKind: 'local_service' })
+    localhostPlan.target.locator = locator
+    let localhostDispatches = 0
+    const result = await executeAdversarialCampaign({
+      ...runtimeOptions(localhostPlan),
+      scopeAuthorize: undefined,
+      dispatch: async () => {
+        localhostDispatches += 1
+        return { status: 'OBSERVED', output_bytes: 1, escalation_triggers: [] }
+      },
+    })
+    assert.equal(result.status, 'COMPLETED', locator)
+    assert.equal(localhostDispatches, 2, locator)
+  }
 })
 
 test('a non-L3 plan with no actions cannot report a zero-work completion', async () => {
@@ -1722,11 +1754,12 @@ test('a non-L3 plan with no actions cannot report a zero-work completion', async
   assert.equal(dispatches, 0)
 })
 
-test('runtime refuses a valid but unwired generator plan instead of reporting false completion', async () => {
+test('runtime deterministically expands and executes sealed generator plans within bounds', async () => {
   const plan = exactPlan({ targetKind: 'repository' })
   delete plan.actions
+  plan.limits.max_actions = 4
   plan.generator = {
-    generator_id: 'generator:runtime-unwired',
+    generator_id: 'generator:runtime-deterministic',
     algorithm: 'fast-check',
     version: '4.9.0',
     generator_sha256: SHA_D,
@@ -1742,16 +1775,42 @@ test('runtime refuses a valid but unwired generator plan instead of reporting fa
       parameters: { method: 'GET', path_template: '/objects/{request.object_id}' },
     },
   }
-  let dispatches = 0
+  const seenFirst = []
+  const first = await executeAdversarialCampaign({
+    ...runtimeOptions(plan),
+    scopeAuthorize: undefined,
+    dispatch: async (action) => {
+      seenFirst.push(action)
+      return { status: 'OBSERVED', output_bytes: 1, escalation_triggers: [] }
+    },
+  })
+  assert.equal(first.status, 'LIMIT_EXHAUSTED')
+  assert.equal(seenFirst.length, 4)
+  assert.equal(seenFirst[0].purpose, 'control')
+  assert.deepEqual(seenFirst.slice(1).map((a) => a.purpose), ['attack', 'attack', 'attack'])
+  assert.ok(seenFirst.every((a) => !a.parameters.path_template.includes('{request.object_id}')))
+
+  const seenSecond = []
+  await executeAdversarialCampaign({
+    ...runtimeOptions(plan),
+    scopeAuthorize: undefined,
+    dispatch: async (action) => {
+      seenSecond.push(action)
+      return { status: 'OBSERVED', output_bytes: 1, escalation_triggers: [] }
+    },
+  })
+  assert.deepEqual(seenFirst, seenSecond)
+
+  const oversized = structuredClone(plan)
+  oversized.generator.max_case_bytes = 32
   await assert.rejects(
     () => executeAdversarialCampaign({
-      ...runtimeOptions(plan),
+      ...runtimeOptions(oversized),
       scopeAuthorize: undefined,
-      dispatch: async () => { dispatches += 1; return {} },
+      dispatch: async () => ({ status: 'OBSERVED', output_bytes: 1, escalation_triggers: [] }),
     }),
-    (error) => error.code === 'ADVERSARIAL_GENERATOR_UNSUPPORTED',
+    (error) => error.code === 'ADVERSARIAL_GENERATOR_CASE_BYTES_EXCEEDED',
   )
-  assert.equal(dispatches, 0)
 })
 
 test('Break Their Bones autonomously chooses tactical scope and checkpoints inside its envelope', async () => {
@@ -2075,6 +2134,68 @@ test('a separately signed break-glass artifact binds the operator authorization 
   assert.equal(result.preflight_mode, 'BREAK_GLASS')
   assert.deepEqual(result.waived_preflight_controls, ['target_health_monitoring'])
   assert.equal(result.dispatched_actions, 1)
+
+  const recoveryPlan = maximumPlan({
+    plan_id: 'plan:break-glass-recovery',
+    risk_class: 'READ_ONLY',
+    limits: limits({ max_actions: 8 }),
+  })
+  recoveryPlan.campaign_envelope.max_actions = 8
+  recoveryPlan.campaign_envelope.max_chain_depth = 2
+  const recoveryReceipt = campaignAuthorizationReceiptFor(recoveryPlan)
+  const recoveryOverride = createAdversarialBreakGlassOverride({
+    plan: recoveryPlan,
+    authorizationReceipt: recoveryReceipt,
+    overrideId: 'break-glass:runtime-recovery-002',
+    failedControls: [{
+      control: 'target_health_monitoring',
+      status: 'UNAVAILABLE',
+      observation_sha256: SHA_D,
+    }],
+    rationale: 'Health telemetry is temporarily unavailable; compensating 2-action ceiling applied.',
+    incidentReference: 'change:runtime-recovery-002',
+    compensatingLimits: {
+      max_actions: 2,
+      max_wall_time_ms: 15_000,
+      max_aggregate_output_bytes: 8_192,
+      max_concurrency: 1,
+    },
+    issuedAt: '2026-09-03T10:05:00.000Z',
+    expiresAt: '2026-09-03T10:10:00.000Z',
+    nonce: 'BREAK_GLASS_RECOVERY_NONCE_002',
+    approver: { id: 'operator:executive', role: 'SECURITY_EXECUTIVE' },
+    privateKey: breakGlassKey.privateKey,
+  })
+  let preflightChecks = 0
+  const recoveryQueue = [tacticalAction('bg-rec-1'), tacticalAction('bg-rec-2')]
+  const recovered = await executeAdversarialCampaign(runtimeOptions(recoveryPlan, {
+    runtimePreflight: () => {
+      preflightChecks += 1
+      const current = Object.fromEntries(L3_PREFLIGHT_FLAGS.map((flag) => [flag, true]))
+      if (preflightChecks === 1) {
+        current.target_health_monitoring = false
+        current.control_observations = {
+          target_health_monitoring: {
+            status: 'UNAVAILABLE',
+            observation_sha256: SHA_D,
+          },
+        }
+      }
+      return current
+    },
+    proposeNextAction: async () => recoveryQueue.shift() ?? null,
+    breakGlassOverride: recoveryOverride,
+    breakGlassPinnedKey: {
+      key_id: keyId,
+      public_key: breakGlassKey.publicKey,
+      approver_id: 'operator:executive',
+      approver_role: 'SECURITY_EXECUTIVE',
+      delegations: ['break_glass'],
+    },
+    breakGlassNonceStore: oneUseStore(),
+  }))
+  assert.equal(recovered.status, 'LIMIT_EXHAUSTED')
+  assert.equal(recovered.dispatched_actions, 2)
 })
 
 test('adaptive actions reject unknown fields and duplicate action identities before replay', async () => {
@@ -2455,6 +2576,22 @@ test('unknown and under-classified effects fail before scope or dispatch', async
     assert.equal(scopeChecks, 0)
     assert.equal(dispatches, 0)
   }
+
+  for (const locator of ['http://localhost:8080/health', 'https://localhost:8443/api']) {
+    const localhostPlan = exactPlan({ targetKind: 'local_service' })
+    localhostPlan.target.locator = locator
+    let localhostDispatches = 0
+    const result = await executeAdversarialCampaign({
+      ...runtimeOptions(localhostPlan),
+      scopeAuthorize: undefined,
+      dispatch: async () => {
+        localhostDispatches += 1
+        return { status: 'OBSERVED', output_bytes: 1, escalation_triggers: [] }
+      },
+    })
+    assert.equal(result.status, 'COMPLETED', locator)
+    assert.equal(localhostDispatches, 2, locator)
+  }
 })
 
 test('mandatory checkpoints pause when their exact continuation is not acknowledged', async () => {
@@ -2473,6 +2610,61 @@ test('mandatory checkpoints pause when their exact continuation is not acknowled
   assert.equal(result.status, 'PAUSED_CHECKPOINT')
   assert.deepEqual(result.stop_reasons, ['CHECKPOINT_NOT_ACKNOWLEDGED'])
   assert.equal(dispatches, 2)
+})
+
+test('L3 checkpoint pause allows re-entry and resume when acknowledged within max_resume_count', async (t) => {
+  const plan = maximumPlan({ plan_id: 'plan:l3-checkpoint-resume' })
+  plan.campaign_envelope.checkpoint_policy.interval_actions = 1
+  plan.campaign_envelope.checkpoint_policy.max_resume_count = 1
+  plan.campaign_envelope.max_actions = 2
+  plan.campaign_envelope.max_chain_depth = 2
+  plan.limits.max_actions = 2
+  const file = await trustedFileLedger(t, plan)
+  const queue = [tacticalAction('resume-one'), tacticalAction('resume-two')]
+  let dispatches = 0
+
+  const paused = await executeAdversarialCampaign(runtimeOptions(plan, {
+    trustedCampaignLedger: file.ledger,
+    runtimePreflight: Object.fromEntries(L3_PREFLIGHT_FLAGS.map((flag) => [flag, true])),
+    proposeNextAction: async () => queue.shift() ?? null,
+    checkpoint: async () => undefined,
+    dispatch: async () => {
+      dispatches += 1
+      return { status: 'OBSERVED', output_bytes: 1, escalation_triggers: [] }
+    },
+  }))
+  assert.equal(paused.status, 'PAUSED_CHECKPOINT')
+  assert.deepEqual(paused.stop_reasons, ['CHECKPOINT_NOT_ACKNOWLEDGED'])
+  assert.equal(dispatches, 1)
+  assert.equal(file.ledger.snapshot().terminal, false)
+  assert.equal(file.ledger.snapshot().pending_stop, null)
+  assert.ok(file.ledger.snapshot().pending_checkpoint)
+
+  const reopened = await openAdversarialCampaignLedger({
+    directory: file.directory,
+    binding: file.binding,
+  })
+  const resumed = await executeAdversarialCampaign(runtimeOptions(plan, {
+    trustedCampaignLedger: reopened,
+    runtimePreflight: Object.fromEntries(L3_PREFLIGHT_FLAGS.map((flag) => [flag, true])),
+    proposeNextAction: async () => queue.shift() ?? null,
+    checkpoint: async (record) => ({
+      decision: 'CONTINUE',
+      plan_sha256: record.plan_sha256,
+      authorization_id: record.authorization_id,
+      scope_revision_sha256: record.scope_revision_sha256,
+      actions_used: record.actions_used,
+    }),
+    dispatch: async () => {
+      dispatches += 1
+      return { status: 'OBSERVED', output_bytes: 1, escalation_triggers: [] }
+    },
+  }))
+  assert.equal(resumed.status, 'LIMIT_EXHAUSTED')
+  assert.deepEqual(resumed.stop_reasons, ['MAX_ACTIONS_EXHAUSTED'])
+  assert.equal(dispatches, 2)
+  assert.equal(reopened.snapshot().resume_count, 1)
+  assert.equal(reopened.snapshot().terminal, true)
 })
 
 test('maximum-authority repository campaigns still require current authorization and scope currency', async () => {
@@ -2585,7 +2777,27 @@ test('authorization expiry during an awaited scope decision blocks the exact act
   assert.equal(dispatches, 0)
 })
 
-test('a backwards wall-clock jump pauses before target dispatch', async () => {
+test('minor NTP wall-clock jitter is tolerated while large backwards jumps pause before target dispatch', async () => {
+  const jitterPlan = exactPlan()
+  let jitterWallTime = Date.parse('2026-09-03T10:05:00.000Z')
+  let jitterMonotonicTime = 1_000
+  let jitterDispatches = 0
+  const tolerated = await executeAdversarialCampaign(runtimeOptions(jitterPlan, {
+    wallClock: () => jitterWallTime,
+    monotonicClock: () => jitterMonotonicTime,
+    scopeAuthorize: async (action, context) => {
+      jitterWallTime -= 1_000
+      jitterMonotonicTime += 1
+      return allowScope(action, context)
+    },
+    dispatch: async () => {
+      jitterDispatches += 1
+      return { status: 'OBSERVED', output_bytes: 1, escalation_triggers: [] }
+    },
+  }))
+  assert.equal(tolerated.status, 'COMPLETED')
+  assert.equal(jitterDispatches, 2)
+
   const plan = exactPlan()
   let wallTime = Date.parse('2026-09-03T10:05:00.000Z')
   let monotonicTime = 1_000
@@ -2594,7 +2806,7 @@ test('a backwards wall-clock jump pauses before target dispatch', async () => {
     wallClock: () => wallTime,
     monotonicClock: () => monotonicTime,
     scopeAuthorize: async (action, context) => {
-      wallTime -= 1
+      wallTime -= 6_000
       monotonicTime += 1
       return allowScope(action, context)
     },

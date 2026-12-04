@@ -346,7 +346,8 @@ test('unkeyed JSON values are removed because they cannot be proven credential-f
     'true',
     '["array-secret",{"name":"safe-label","assertion":"assertion-secret"}]',
     '[123456,false]',
-    '{"items":["nested-array-secret"]}',
+    '[["nested-array-secret"]]',
+    '{"tokens":["nested-array-secret"]}',
   ]) {
     const redacted = redactRequest(normalizeCapturedRequest({
       method: 'POST',
@@ -358,6 +359,28 @@ test('unkeyed JSON values are removed because they cannot be proven credential-f
     assert.notEqual(redacted.body, body)
     assert.ok(redacted.redacted_body_fields.length > 0)
   }
+})
+
+test('JSON arrays of primitives under non-sensitive keys are preserved while sensitive arrays are redacted', () => {
+  const benignBody = '{"ids":[1,2],"tags":["a","b"]}'
+  const benign = redactRequest(normalizeCapturedRequest({
+    method: 'POST',
+    url: 'https://x.example/items',
+    headers: { 'content-type': 'application/json' },
+    body: benignBody,
+  }))
+  assert.equal(benign.body, benignBody)
+  assert.deepEqual(benign.redacted_body_fields, [])
+
+  const sensitive = redactRequest(normalizeCapturedRequest({
+    method: 'POST',
+    url: 'https://x.example/items',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ids: [1, 2], passwords: ['secret-pw-1'], apiKeys: ['secret-key-1'] }),
+  }))
+  assert.doesNotMatch(JSON.stringify(sensitive), /secret-pw-1|secret-key-1/)
+  assert.deepEqual(JSON.parse(sensitive.body).ids, [1, 2])
+  assert.deepEqual(sensitive.redacted_body_fields, ['apiKeys', 'passwords'])
 })
 
 test('malformed form encoding is removed rather than preserved as credential-free bytes', () => {

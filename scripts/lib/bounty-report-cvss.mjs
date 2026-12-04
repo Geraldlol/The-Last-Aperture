@@ -115,3 +115,47 @@ export function suggestAuthzVector({ testerRole, method, ownerStatus }) {
     assessment: 'SUGGESTED_REQUIRES_OPERATOR_REVIEW',
   }
 }
+
+export function suggestScanVector({ verdict, scanClass, roleId }) {
+  const anonymous = !roleId || roleId === 'anonymous'
+  const isOob = verdict === 'OOB_INTERACTION_CANDIDATE' || verdict === 'SSRF_OOB' || scanClass === 'ssrf-oob'
+  const isPassive = verdict === 'PASSIVE' || verdict === 'PASSIVE_SECRET_CANDIDATE' || scanClass === 'passive'
+  const metrics = {
+    AV: 'N',
+    AC: 'L',
+    PR: anonymous ? 'N' : 'L',
+    UI: 'N',
+    S: isOob ? 'C' : 'U',
+    C: isPassive || isOob ? 'H' : 'L',
+    I: 'N',
+    A: 'N',
+  }
+  const rationale = [
+    'AV:N — reachable over the network',
+    'AC:L — reproducible with a single HTTP request',
+    anonymous
+      ? 'PR:N — observed without authentication'
+      : 'PR:L — observed using an authenticated test account',
+    'UI:N — no user interaction required',
+    isOob
+      ? 'S:C — server-side outbound request crosses the component boundary'
+      : 'S:U — impact remains within the observed component unless further verified',
+    isPassive
+      ? 'C:H — high-confidence credential pattern observed in response data'
+      : isOob
+        ? 'C:H — correlated outbound interaction observed; confirm reachable internal services'
+        : 'C:L — differential or error signature observed; confirm impact scope manually',
+    'I:N — no state modification proven by the diagnostic observation',
+    'A:N — no availability impact observed',
+  ]
+  const score = cvssBaseScore(metrics)
+  return {
+    metrics,
+    vector: cvssVectorString(metrics),
+    score,
+    band: cvssSeverityBand(score),
+    rationale,
+    caveats: ['Confirm downstream reachability and data sensitivity before finalizing severity.'],
+    assessment: 'SUGGESTED_REQUIRES_OPERATOR_REVIEW',
+  }
+}

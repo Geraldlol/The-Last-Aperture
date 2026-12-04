@@ -34,6 +34,7 @@ const PERSISTED_HEADER_CLASSES = new Set([
   'content-encoding',
   'content-length',
   'content-security-policy',
+  'content-security-policy-report-only',
   'content-type',
   'cross-origin-embedder-policy',
   'cross-origin-opener-policy',

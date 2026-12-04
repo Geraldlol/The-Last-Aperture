@@ -25,8 +25,8 @@ import { terminalSafeSerializedJson, terminalSafeText } from './lib/terminal-tex
 const HELP = `last-aperture authorized HTTP reconnaissance ${PLATFORM_VERSION}
 
 Usage:
-  http-recon go <exact-https-url> [--out <bundle>] [--method <HEAD|GET|OPTIONS>] [--safe-to-get] [--request-header-profile <controller-profile>] [--tls-spki-sha256 <hex>] [--json]
-  http-recon plan --target-url <exact-https-url> --operator-id <id> --authorized-by <name-or-role> --authorization-reference <reference> --out <bundle> [--method <HEAD|GET|OPTIONS>] [--safe-to-get] [--request-header-profile <controller-profile>] [--tls-spki-sha256 <hex>] [--json]
+  http-recon go <exact-url> [--out <bundle>] [--method <HEAD|GET|OPTIONS>] [--safe-to-get] [--header "<Name: Value>"] [--request-header-profile <controller-profile>] [--allow-private-targets] [--allow-insecure-http] [--allow-query] [--retain-body] [--max-actions <1..256>] [--tls-spki-sha256 <hex>] [--json]
+  http-recon plan --target-url <exact-url> [--target-url <exact-url>...] --operator-id <id> --authorized-by <name-or-role> --authorization-reference <reference> --out <bundle> [--method <HEAD|GET|OPTIONS>] [--safe-to-get] [--header "<Name: Value>"] [--request-header-profile <controller-profile>] [--allow-private-targets] [--allow-insecure-http] [--allow-query] [--retain-body] [--max-actions <1..256>] [--tls-spki-sha256 <hex>] [--json]
   http-recon next <bundle> [--json]
   http-recon run <bundle> <action-id> --operator-id <id> --rationale <text> [--json]
   http-recon stop <bundle> --operator-id <id> --reason <text> [--json]
@@ -58,6 +58,8 @@ Exit codes:
   1  invalid input, stopped engagement, failed validation, or operational failure
 `
 
+const REPEATABLE_OPTIONS = new Set(['header', 'target-url'])
+
 function parseArguments(values) {
   const positionals = []
   const options = {}
@@ -68,14 +70,22 @@ function parseArguments(values) {
       continue
     }
     const key = value.slice(2)
-    if (!key || Object.hasOwn(options, key)) {
+    if (!key || (!REPEATABLE_OPTIONS.has(key) && Object.hasOwn(options, key))) {
       throw new Error(`invalid or duplicate option ${JSON.stringify(value)}`)
     }
     const next = values[index + 1]
     if (next === undefined || next.startsWith('--')) {
+      if (REPEATABLE_OPTIONS.has(key)) {
+        throw new Error(`--${key} requires a value`)
+      }
       options[key] = true
     } else {
-      options[key] = next
+      if (REPEATABLE_OPTIONS.has(key)) {
+        options[key] ??= []
+        options[key].push(next)
+      } else {
+        options[key] = next
+      }
       index += 1
     }
   }
@@ -87,6 +97,8 @@ const VALUE_OPTIONS = new Set([
   'tls-spki-sha256',
   'method',
   'request-header-profile',
+  'header',
+  'max-actions',
   'authorized-by',
   'authorization-reference',
   'environment',
@@ -99,6 +111,10 @@ const VALUE_OPTIONS = new Set([
 const FLAG_OPTIONS = new Set([
   'json',
   'safe-to-get',
+  'allow-private-targets',
+  'allow-insecure-http',
+  'allow-query',
+  'retain-body',
 ])
 
 const COMMANDS = {
@@ -111,6 +127,12 @@ const COMMANDS = {
       'method',
       'safe-to-get',
       'request-header-profile',
+      'header',
+      'allow-private-targets',
+      'allow-insecure-http',
+      'allow-query',
+      'retain-body',
+      'max-actions',
       'tls-spki-sha256',
       'json',
     ],
@@ -129,6 +151,12 @@ const COMMANDS = {
       'method',
       'safe-to-get',
       'request-header-profile',
+      'header',
+      'allow-private-targets',
+      'allow-insecure-http',
+      'allow-query',
+      'retain-body',
+      'max-actions',
       'tls-spki-sha256',
       'json',
     ],
@@ -187,12 +215,23 @@ function assertShape(command, positionals, options) {
     if (FLAG_OPTIONS.has(key) && value !== true) {
       throw new Error(`--${key} is a flag and does not accept a value`)
     }
-    if (VALUE_OPTIONS.has(key) && typeof value !== 'string') {
-      throw new Error(`--${key} requires a value`)
+    if (VALUE_OPTIONS.has(key)) {
+      if (REPEATABLE_OPTIONS.has(key)) {
+        if (!Array.isArray(value) || value.length === 0 || value.some((item) => typeof item !== 'string')) {
+          throw new Error(`--${key} requires a value`)
+        }
+      } else if (typeof value !== 'string') {
+        throw new Error(`--${key} requires a value`)
+      }
     }
   }
   for (const key of shape.required) {
-    if (typeof options[key] !== 'string' || options[key].trim() === '') {
+    const val = options[key]
+    if (REPEATABLE_OPTIONS.has(key)) {
+      if (!Array.isArray(val) || val.length === 0 || val.some((item) => item.trim() === '')) {
+        throw new Error(`${command} requires --${key} <value>`)
+      }
+    } else if (typeof val !== 'string' || val.trim() === '') {
       throw new Error(`${command} requires --${key} <value>`)
     }
   }
@@ -207,17 +246,43 @@ function printJson(value) {
   process.stdout.write(terminalSafeSerializedJson(stableJson(value)))
 }
 
+function parseMaxActionsOption(raw) {
+  if (raw === undefined) return undefined
+  if (!/^[1-9][0-9]*$/.test(String(raw))) {
+    throw new Error('--max-actions must be an integer between 1 and 256')
+  }
+  const parsed = Number.parseInt(String(raw), 10)
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 256) {
+    throw new Error('--max-actions must be an integer between 1 and 256')
+  }
+  return parsed
+}
+
 function operatorAttestedPlanInput(options, directedAt) {
-  const targetUrl = new URL(options['target-url']).href
+  const rawTargetUrls = Array.isArray(options['target-url'])
+    ? options['target-url']
+    : [options['target-url']]
+  const targetUrls = rawTargetUrls.map((item) => new URL(item).href)
+  const targetUrl = targetUrls[0]
   const declaredAt = directedAt instanceof Date
     ? directedAt.toISOString()
     : new Date(directedAt).toISOString()
+  const method = (options.method ?? 'HEAD').toUpperCase()
+  const safeToGet = options['safe-to-get'] === true ? true : (method === 'GET' ? true : false)
+  const maxActions = parseMaxActionsOption(options['max-actions'])
   return {
     targetUrl,
+    ...(targetUrls.length > 1 ? { targetUrls } : {}),
     tlsSpkiSha256: options['tls-spki-sha256'],
-    method: options.method ?? 'HEAD',
-    safeToGet: options['safe-to-get'] === true,
+    method,
+    safeToGet,
     requestHeaderProfile: options['request-header-profile'],
+    ...(options.header ? { customHeaders: options.header } : {}),
+    ...(options['allow-private-targets'] === true ? { allowPrivateTargets: true } : {}),
+    ...(options['allow-insecure-http'] === true ? { allowInsecureHttp: true } : {}),
+    ...(options['allow-query'] === true ? { allowQuery: true } : {}),
+    ...(options['retain-body'] === true ? { retainBody: true } : {}),
+    ...(maxActions !== undefined ? { maxActions } : {}),
     operatorId: options['operator-id'],
     authorizedBy: options['authorized-by'],
     authorizationReference: options['authorization-reference'],
@@ -230,7 +295,10 @@ function operatorAttestedPlanInput(options, directedAt) {
       declared_at: declaredAt,
       authorization_reference: options['authorization-reference'],
       statement: OPERATOR_HTTPS_AUTHORIZATION_STATEMENT,
-      target: { kind: 'https_url', url: targetUrl },
+      target: {
+        kind: targetUrl.startsWith('http://') ? 'http_url' : 'https_url',
+        url: targetUrl,
+      },
     },
     out: options.out,
   }
@@ -271,12 +339,21 @@ export async function main(
       .update(`${targetUrl}\u0000${declaredAt}`)
       .digest('hex')
       .slice(0, 24)}`
+    const method = (options.method ?? 'HEAD').toUpperCase()
+    const safeToGet = options['safe-to-get'] === true ? true : (method === 'GET' ? true : false)
+    const maxActions = parseMaxActionsOption(options['max-actions'])
     const summary = await goTarget({
       targetUrl,
       tlsSpkiSha256: options['tls-spki-sha256'],
-      method: options.method ?? 'HEAD',
-      safeToGet: options['safe-to-get'] === true,
+      method,
+      safeToGet,
       requestHeaderProfile: options['request-header-profile'],
+      ...(options.header ? { customHeaders: options.header } : {}),
+      ...(options['allow-private-targets'] === true ? { allowPrivateTargets: true } : {}),
+      ...(options['allow-insecure-http'] === true ? { allowInsecureHttp: true } : {}),
+      ...(options['allow-query'] === true ? { allowQuery: true } : {}),
+      ...(options['retain-body'] === true ? { retainBody: true } : {}),
+      ...(maxActions !== undefined ? { maxActions } : {}),
       environment: options.environment ?? 'production',
       out: options.out,
       operatorAuthorization: {
@@ -287,7 +364,10 @@ export async function main(
         declared_at: declaredAt,
         authorization_reference: authorizationReference,
         statement: OPERATOR_HTTPS_AUTHORIZATION_STATEMENT,
-        target: { kind: 'https_url', url: targetUrl },
+        target: {
+          kind: targetUrl.startsWith('http://') ? 'http_url' : 'https_url',
+          url: targetUrl,
+        },
       },
       planImpl: planAttested,
       runImpl: runAction,

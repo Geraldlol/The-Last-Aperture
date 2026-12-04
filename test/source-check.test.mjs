@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { checkJavaScriptSource, SOURCE_CHECK_LIMITS, SOURCE_CHECK_VERSION } from '../scripts/lib/source-check.mjs'
+import {
+  checkJavaScriptSource,
+  checkSource,
+  SOURCE_CHECK_LIMITS,
+  SOURCE_CHECK_VERSION,
+} from '../scripts/lib/source-check.mjs'
+import {
+  isSupportedSourceCheckPath,
+  SOURCE_CHECK_SUPPORTED_EXTENSIONS,
+} from '../scripts/lib/source-check-path.mjs'
 
 test('the passive checker identifies a literal global TLS override without executing source', () => {
   const result = checkJavaScriptSource({
@@ -194,5 +203,83 @@ test('nested destructuring member writes and indirect environment writes are exp
     assert.equal(result.observations.length, 0, source)
     assert.equal(result.status, 'PARTIAL', source)
     assert.ok(result.gaps.length > 0)
+  }
+})
+
+test('checkSource supports TypeScript (.ts, .mts, .cts) via stripTypeScriptTypes and degrades gracefully when unavailable', () => {
+  assert.deepEqual(SOURCE_CHECK_SUPPORTED_EXTENSIONS, ['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts'])
+  assert.equal(isSupportedSourceCheckPath('src/client.ts'), true)
+  assert.equal(isSupportedSourceCheckPath('src/client.mts'), true)
+  assert.equal(isSupportedSourceCheckPath('src/client.cts'), true)
+  assert.equal(isSupportedSourceCheckPath('src/client.ts', { allowTypeScript: false }), false)
+  assert.equal(isSupportedSourceCheckPath('src/view.tsx'), false)
+
+  const tsSource = [
+    'import https from "node:https";',
+    'interface ClientConfig { endpoint: string }',
+    'export function connectClient(_cfg: ClientConfig): void {',
+    '  https.request("https://example.test", { rejectUnauthorized: false });',
+    '}',
+  ].join('\n')
+  const tsResult = checkSource({ path: 'src/client.ts', source: tsSource })
+  assert.equal(tsResult.status, 'CHECKED')
+  assert.equal(tsResult.observations.length, 1)
+  assert.equal(tsResult.observations[0].rule_id, 'node-tls-option-disable')
+  assert.equal(tsResult.observations[0].line, 4)
+
+  const mtsResult = checkSource({
+    path: 'src/env.mts',
+    source: 'const flag: string = "0";\nprocess.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";\nexport { flag };\n',
+  })
+  assert.equal(mtsResult.status, 'CHECKED')
+  assert.equal(mtsResult.observations.length, 1)
+  assert.equal(mtsResult.observations[0].rule_id, 'node-tls-env-disable')
+
+  const ctsResult = checkSource({
+    path: 'src/legacy.cts',
+    source: 'const https = require("node:https");\nconst port: number = 443;\nhttps.get({ port, rejectUnauthorized: true });\n',
+  })
+  assert.equal(ctsResult.status, 'CHECKED')
+  assert.equal(ctsResult.observations.length, 0)
+
+  const degraded = checkSource({
+    path: 'src/client.ts',
+    source: tsSource,
+    stripTypesImpl: null,
+  })
+  assert.equal(degraded.status, 'NOT_ASSESSED')
+  assert.equal(degraded.gaps[0].code, 'TYPESCRIPT_RUNTIME_UNSUPPORTED')
+})
+
+test('checkSource resolves immutable local const TLS option objects while rejecting mutated or escaping bindings', () => {
+  for (const [path, source] of [
+    ['src/a.js', 'import https from "node:https";\nconst opts = { rejectUnauthorized: false };\nhttps.request(opts);'],
+    ['src/b.ts', 'import * as https from "node:https";\nconst opts: https.RequestOptions = { rejectUnauthorized: false };\nhttps.get("https://example.test", opts);'],
+    ['src/c.mjs', 'import { Agent } from "node:https";\nconst agentOpts = { rejectUnauthorized: false };\nnew Agent(agentOpts);'],
+    ['src/d.js', 'import tls from "node:tls";\nconst tlsOpts = { rejectUnauthorized: false };\ntls.connect(443, "example.test", tlsOpts);'],
+  ]) {
+    const result = checkSource({ path, source })
+    assert.equal(result.status, 'CHECKED', path)
+    assert.deepEqual(result.observations.map(({ rule_id }) => rule_id), ['node-tls-option-disable'], path)
+  }
+
+  const safeConst = checkSource({
+    path: 'src/safe.ts',
+    source: 'import https from "node:https";\nconst opts: { rejectUnauthorized: boolean } = { rejectUnauthorized: true };\nhttps.request(opts);\n',
+  })
+  assert.equal(safeConst.status, 'CHECKED')
+  assert.deepEqual(safeConst.observations, [])
+  assert.deepEqual(safeConst.gaps, [])
+
+  for (const unsafeSource of [
+    'import https from "node:https"; let opts = { rejectUnauthorized: true }; https.request(opts);',
+    'import https from "node:https"; const opts = { rejectUnauthorized: true }; opts.rejectUnauthorized = false; https.request(opts);',
+    'import https from "node:https"; const opts = { rejectUnauthorized: true }; mutate(opts); https.request(opts);',
+    'import https from "node:https"; const opts = { ...extra, rejectUnauthorized: false }; https.request(opts);',
+  ]) {
+    const result = checkSource({ path: 'src/unsafe.js', source: unsafeSource })
+    assert.equal(result.status, 'PARTIAL', unsafeSource)
+    assert.equal(result.observations.length, 0, unsafeSource)
+    assert.ok(result.gaps.length > 0, unsafeSource)
   }
 })

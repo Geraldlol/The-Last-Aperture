@@ -75,17 +75,19 @@ test('ingests flows into a queryable store', sqliteOptions, async () => {
     const result = await ingestFlows({ bundlePath: dir })
     assert.equal(result.ingested, 2)
     assert.equal(result.status, 'INGESTED')
-    const all = queryFlows({ bundlePath: dir })
+    const all = await queryFlows({ bundlePath: dir })
     assert.equal(all.length, 2)
-    const forbidden = queryFlows({ bundlePath: dir, where: 'status = 403' })
+    const forbidden = await queryFlows({ bundlePath: dir, status: 403 })
     assert.equal(forbidden.length, 1)
     assert.match(forbidden[0].url, /\/api\/me$/)
+    const byPrefix = await queryFlows({ bundlePath: dir, pathPrefix: '/api/orders' })
+    assert.equal(byPrefix.length, 1)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
 })
 
-test('the store is queryable by host and decision', sqliteOptions, async () => {
+test('the store is queryable by host and decision and rejects SQL injection filters', sqliteOptions, async () => {
   const dir = await bundleWith([
     flow(),
     flow({
@@ -98,11 +100,19 @@ test('the store is queryable by host and decision', sqliteOptions, async () => {
   ])
   try {
     await ingestFlows({ bundlePath: dir })
-    const denied = queryFlows({ bundlePath: dir, where: "scope_decision = 'DENY'" })
+    const denied = await queryFlows({ bundlePath: dir, where: "scope_decision = 'DENY'" })
     assert.equal(denied.length, 1)
     assert.equal(denied[0].forwarded, 0, 'a denied flow was never forwarded')
-    const byHost = queryFlows({ bundlePath: dir, where: "host = 'api.acme.example'" })
+    const byHost = await queryFlows({ bundlePath: dir, host: 'api.acme.example' })
     assert.equal(byHost.length, 1)
+    await assert.rejects(
+      () => queryFlows({ bundlePath: dir, where: "1 UNION SELECT 'escape','x',200,'ALLOW',1" }),
+      /unsafe|unsupported/i,
+    )
+    await assert.rejects(
+      () => queryFlows({ bundlePath: dir, where: 'status = 403 OR 1=1' }),
+      /unsafe|unsupported/i,
+    )
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -124,7 +134,7 @@ test('re-ingesting the same capture does not duplicate rows', sqliteOptions, asy
   try {
     await ingestFlows({ bundlePath: dir })
     await ingestFlows({ bundlePath: dir })
-    assert.equal(queryFlows({ bundlePath: dir }).length, 1)
+    assert.equal((await queryFlows({ bundlePath: dir })).length, 1)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

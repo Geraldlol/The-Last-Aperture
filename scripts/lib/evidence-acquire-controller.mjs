@@ -394,15 +394,28 @@ async function createPublishedLock(directory, file, label, faultInjector, public
   const record = lockRecord()
   const bytes = Buffer.from(canonicalJson(record), 'utf8')
   let created
+  let expectedInfo
   let failure
   let snapshot
   try {
     created = await writeBytesExclusively(temporary, bytes)
     await publishFileCreateOnlyDurably(temporary, target)
+    expectedInfo = created
+    if (process.platform === 'win32') {
+      const published = await lstat(target, { bigint: true })
+      if (
+        published.isFile()
+        && !published.isSymbolicLink()
+        && published.dev === created.dev
+        && published.size === created.size
+      ) {
+        expectedInfo = published
+      }
+    }
     await faultInjector?.(publicationPhase, { path: target })
     snapshot = await readLockSnapshot(target, label)
     validateLockRecord(snapshot, label)
-    if (snapshot.info.nlink !== 1n || !publishedLockMatches(snapshot, created, bytes)) {
+    if (snapshot.info.nlink !== 1n || !publishedLockMatches(snapshot, expectedInfo, bytes)) {
       throw new AcquisitionError('ACQUISITION_LOCK_CHANGED', `${label} changed during publication`)
     }
   } catch (error) {
@@ -419,7 +432,7 @@ async function createPublishedLock(directory, file, label, faultInjector, public
         // An absent, malformed, or replaced target cannot be proven to be ours.
         // Leave it untouched and preserve the publication failure.
       }
-      if (visible && publishedLockMatches(visible, created, bytes)) {
+      if (visible && publishedLockMatches(visible, expectedInfo ?? created, bytes)) {
         try {
           await quarantineExpectedLock({
             path: target,

@@ -31,6 +31,14 @@ export function isSsrfCandidate(insertionPoint) {
     || insertionPoint.hints.includes('hostname-valued')
 }
 
+function escapeJsonPointerToken(token) {
+  return String(token).replaceAll('~', '~0').replaceAll('/', '~1')
+}
+
+function unescapeJsonPointerToken(token) {
+  return String(token).replaceAll('~1', '/').replaceAll('~0', '~')
+}
+
 function walkJson(value, pointer, visit) {
   if (Array.isArray(value)) {
     value.forEach((entry, index) => walkJson(entry, `${pointer}/${index}`, visit))
@@ -38,7 +46,7 @@ function walkJson(value, pointer, visit) {
   }
   if (value !== null && typeof value === 'object') {
     for (const [key, entry] of Object.entries(value)) {
-      walkJson(entry, `${pointer}/${key}`, visit)
+      walkJson(entry, `${pointer}/${escapeJsonPointerToken(key)}`, visit)
     }
     return
   }
@@ -86,7 +94,7 @@ export function findInsertionPoints(request) {
       const body = JSON.parse(request.body)
       walkJson(body, '', (value, pointer) => {
         if (value === null || typeof value === 'object') return
-        const name = pointer.split('/').pop()
+        const name = pointer === '' ? '' : unescapeJsonPointerToken(pointer.split('/').pop())
         points.push({
           location: 'json',
           pointer: pointer === '' ? '/' : pointer,
@@ -115,14 +123,28 @@ export function findInsertionPoints(request) {
 
 function setJsonPointer(root, pointer, nextValue) {
   if (pointer === '/' || pointer === '') return nextValue
-  const parts = pointer.split('/').slice(1)
+  const parts = pointer.split('/').slice(1).map(unescapeJsonPointerToken)
   const clone = structuredClone(root)
   let cursor = clone
   for (let index = 0; index < parts.length - 1; index += 1) {
-    cursor = cursor[Array.isArray(cursor) ? Number.parseInt(parts[index], 10) : parts[index]]
+    const key = Array.isArray(cursor) ? Number.parseInt(parts[index], 10) : parts[index]
+    if (!Array.isArray(cursor) && !Object.hasOwn(cursor, key)) {
+      throw new Error(`JSON pointer segment ${JSON.stringify(key)} not found`)
+    }
+    cursor = cursor[key]
   }
   const last = parts[parts.length - 1]
-  cursor[Array.isArray(cursor) ? Number.parseInt(last, 10) : last] = nextValue
+  const key = Array.isArray(cursor) ? Number.parseInt(last, 10) : last
+  if (!Array.isArray(cursor) && (key === '__proto__' || key === 'constructor' || key === 'prototype')) {
+    Object.defineProperty(cursor, key, {
+      value: nextValue,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    })
+  } else {
+    cursor[key] = nextValue
+  }
   return clone
 }
 

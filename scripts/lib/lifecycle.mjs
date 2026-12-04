@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto'
-import { isSurvivingFinding } from './findings.mjs'
+import {
+  hasAuthenticatedTriage,
+  hasAuthenticatedVerification,
+  isSurvivingFinding,
+} from './findings.mjs'
 import { compareCanonicalStrings } from './canonical-order.mjs'
 import { filterResolvedCoverageGaps } from './coverage-gaps.mjs'
 
@@ -466,10 +470,26 @@ function groupedFindings(run) {
   return groups
 }
 
+function groupedWithdrawnFindings(run) {
+  const groups = new Map()
+  for (const finding of (run.findings ?? []).filter((entry) => !isSurvivingFinding(entry))) {
+    const fingerprint = findingFingerprint(finding)
+    const group = groups.get(fingerprint) ?? []
+    group.push(finding)
+    groups.set(fingerprint, group)
+  }
+  for (const group of groups.values()) {
+    group.sort((left, right) =>
+      compareCanonicalStrings(String(left.candidate_id), String(right.candidate_id)))
+  }
+  return groups
+}
+
 export function compareRuns(baseline, current) {
   const compatibility = comparisonCompatibility(baseline, current)
   const baselineByFingerprint = groupedFindings(baseline)
   const currentByFingerprint = groupedFindings(current)
+  const withdrawnByFingerprint = groupedWithdrawnFindings(current)
   const comparedLenses = [...new Set([
     ...activeFindings(baseline).map(({ lens }) => lens),
     ...activeFindings(current).map(({ lens }) => lens),
@@ -544,8 +564,29 @@ export function compareRuns(baseline, current) {
         resolution_authority: coverageAuthorityForFinding(current, finding),
       })
     }
+    const withdrawnGroup = [...(withdrawnByFingerprint.get(fingerprint) ?? [])]
+    let withdrawnCursor = 0
     for (const { finding, matched } of previous) {
       if (matched) continue
+      const withdrawnMatch = withdrawnGroup[withdrawnCursor] ?? null
+      if (withdrawnMatch) {
+        withdrawnCursor += 1
+        const semanticAuthority = hasAuthenticatedVerification(withdrawnMatch)
+          ? withdrawnMatch.verification_authority
+          : hasAuthenticatedTriage(withdrawnMatch)
+            ? withdrawnMatch.triage_authority
+            : 'UNAUTHENTICATED_COVERAGE_ABSENCE'
+        results.push({
+          fingerprint,
+          candidate_id: finding.candidate_id,
+          state: 'fixed',
+          finding: null,
+          baseline_finding: finding,
+          resolution_authority: coverageAuthorityForFinding(current, withdrawnMatch),
+          semantic_resolution_authority: semanticAuthority,
+        })
+        continue
+      }
       const comparableCoverage = (
         (compatibility.comparable || lensComparabilityByName.get(finding.lens)?.comparable === true)
         && topicContractSupportsResolution(baseline, current, finding, compatibility)
@@ -554,9 +595,8 @@ export function compareRuns(baseline, current) {
       results.push({
         fingerprint,
         candidate_id: finding.candidate_id,
-        // Comparable coverage can establish only that the current provider did
-        // not return the prior semantic finding. None of the currently enrolled
-        // coverage authorities authenticates that the vulnerability is fixed.
+        // Comparable coverage without an authenticated withdrawal record can
+        // establish only that the current provider did not return the prior finding.
         state: comparableCoverage
           ? 'claimed-fixed'
           : 'not-observed',

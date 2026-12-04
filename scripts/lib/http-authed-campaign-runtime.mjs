@@ -1,6 +1,7 @@
 import { constants as fsConstants } from 'node:fs'
 import { lstat, open } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
+import { decodeHttpBody } from './core/http-decompress.mjs'
 
 import {
   createHttpAuthedHttpsTransport,
@@ -243,7 +244,6 @@ async function readStableBoundedFile(path, label, maximum, {
   if (
     !info.isFile()
     || info.isSymbolicLink()
-    || (info.nlink !== 1 && info.nlink !== 1n)
     || info.size < minimum
     || info.size > maximum
   ) {
@@ -259,7 +259,6 @@ async function readStableBoundedFile(path, label, maximum, {
     const before = await handle.stat()
     if (
       !before.isFile()
-      || (before.nlink !== 1 && before.nlink !== 1n)
       || before.size < minimum
       || before.size > maximum
       || before.dev !== info.dev
@@ -271,7 +270,7 @@ async function readStableBoundedFile(path, label, maximum, {
     ) {
       throw runtimeError(
         'HTTP_AUTHED_CAMPAIGN_INPUT_UNSAFE',
-        `${label} must remain one regular unlinked file within its byte limit`,
+        `${label} must remain one regular non-symlink file within its byte limit`,
       )
     }
     const buffer = Buffer.alloc(before.size + 1)
@@ -287,8 +286,6 @@ async function readStableBoundedFile(path, label, maximum, {
       !after.isFile()
       || !endpointAfter.isFile()
       || endpointAfter.isSymbolicLink()
-      || (after.nlink !== 1 && after.nlink !== 1n)
-      || (endpointAfter.nlink !== 1 && endpointAfter.nlink !== 1n)
       || before.dev !== after.dev
       || before.ino !== after.ino
       || before.size !== after.size
@@ -407,28 +404,53 @@ function createProtectedMutationTransport({ scope, action, protectedTransport })
           }
         },
       })
+      const rawBody = Buffer.concat(observedChunks)
+      let body = rawBody
+      const encodings = observedHeaders
+        .filter(({ name }) => name === 'content-encoding')
+        .map(({ value }) => value.trim().toLowerCase())
+        .filter(Boolean)
+      if (encodings.some((value) => value !== 'identity')) {
+        try {
+          body = decodeHttpBody(rawBody, encodings.join(', '), {
+            maxOutputBytes: request.maxResponseBytes,
+          })
+        } catch (cause) {
+          rawBody.fill(0)
+          if (['BEFORE_READ', 'AFTER_READ', 'ROLLBACK_VERIFY'].includes(request.phase)) {
+            throw runtimeError(
+              'HTTP_AUTHED_MUTATION_JSON_RESPONSE_REQUIRED',
+              'mutation verification reads require a decodable JSON response within the byte limit',
+              { cause },
+            )
+          }
+          throw runtimeError(
+            cause?.code ?? 'HTTP_AUTHED_RESPONSE_DECODE_FAILED',
+            cause?.message || 'response body could not be decoded',
+            { cause },
+          )
+        } finally {
+          if (body !== rawBody) rawBody.fill(0)
+        }
+      }
       if (['BEFORE_READ', 'AFTER_READ', 'ROLLBACK_VERIFY'].includes(request.phase)) {
-        const encodings = observedHeaders
-          .filter(({ name }) => name === 'content-encoding')
-          .map(({ value }) => value.trim().toLowerCase())
         const contentTypes = observedHeaders
           .filter(({ name }) => name === 'content-type')
           .map(({ value }) => value.split(';', 1)[0].trim().toLowerCase())
         if (
-          encodings.some((value) => value !== 'identity')
-          || contentTypes.length !== 1
+          contentTypes.length !== 1
           || !(
             contentTypes[0] === 'application/json'
             || /^application\/[a-z0-9!#$&^_.+-]+\+json$/.test(contentTypes[0])
           )
         ) {
+          body.fill(0)
           throw runtimeError(
             'HTTP_AUTHED_MUTATION_JSON_RESPONSE_REQUIRED',
-            'mutation verification reads require one unencoded JSON response',
+            'mutation verification reads require one JSON response',
           )
         }
       }
-      const body = Buffer.concat(observedChunks)
       return {
         status: response.status,
         responseBytes: response.responseBytes,
@@ -532,6 +554,8 @@ async function runHttpAuthedCampaignRuntime({
   transientCredential,
   credentialInput,
   credentialStdinReader,
+  refreshCredential,
+  continueOnAuthStatus = false,
   browserSessionRequested = false,
   browserTransportFactory = createHttpAuthedBrowserBridgeServer,
   onBrowserPairing,
@@ -647,6 +671,7 @@ async function runHttpAuthedCampaignRuntime({
         independentlyVerified: scope.authorization.independently_verified,
         operatorId,
         initialize: false,
+        continueOnAuthStatus: continueOnAuthStatus === true || scope.continue_on_auth_status === true,
         trustedHead: trustedLedgerHead,
         now: clock,
       })
@@ -704,6 +729,8 @@ async function runHttpAuthedCampaignRuntime({
           transientCredential,
           credentialInput,
           readStdin: credentialStdinReader,
+          refreshCredential,
+          allowBindingRotation: Boolean(refreshCredential) || scope.credential?.allow_rotation === true,
         })
       }
 
@@ -752,6 +779,7 @@ async function runHttpAuthedCampaignRuntime({
           existingLease: recoveryTarget.lease,
           expectedCampaignGrantSha256,
           credentialValue: cleanupCredentialValue,
+          allowCredentialRotation: Boolean(refreshCredential) || scope.credential?.allow_rotation === true,
           rollbackBodyBytes,
           now: clock,
           transport: createProtectedMutationTransport({
@@ -805,10 +833,12 @@ async function runHttpAuthedCampaignRuntime({
       independentlyVerified: scope.authorization.independently_verified,
       operatorId,
       initialize: true,
+      continueOnAuthStatus: continueOnAuthStatus === true || scope.continue_on_auth_status === true,
       trustedHead: trustedLedgerHead,
       now: clock,
     })
     let startupStopped = ledger.snapshot().stopped
+    const allowCredentialRotation = Boolean(refreshCredential) || scope.credential?.allow_rotation === true
     if (browserSession) {
       if (activeTransport === undefined && !startupStopped) {
         if (typeof browserTransportFactory !== 'function') {
@@ -872,6 +902,8 @@ async function runHttpAuthedCampaignRuntime({
           transientCredential,
           credentialInput,
           readStdin: credentialStdinReader,
+          refreshCredential,
+          allowBindingRotation: allowCredentialRotation,
           signal,
         }),
         disposeLateValue: (value) => { value?.fill?.(0) },
@@ -880,6 +912,21 @@ async function runHttpAuthedCampaignRuntime({
       })
       startupStopped = credential.stopped
       if (!startupStopped) masterCredential = credential.value
+    }
+    const acquireActionCredential = async () => {
+      if (browserSession) return undefined
+      if (
+        allowCredentialRotation
+        && (typeof refreshCredential === 'function' || scope.credential?.ref !== 'stdin:PIPE')
+      ) {
+        return resolveHttpAuthedCredential({
+          credential: scope.credential,
+          env,
+          refreshCredential,
+          allowBindingRotation: true,
+        })
+      }
+      return masterCredential === undefined ? undefined : Buffer.from(masterCredential)
     }
     const reauthorizeForPurpose = async ({ action, cleanup }) => {
       const currentScopeBytes = await readStableBoundedFile(
@@ -918,6 +965,7 @@ async function runHttpAuthedCampaignRuntime({
       expectedCampaignGrantSha256,
       operatorId,
       ledger,
+      continueOnAuthStatus: continueOnAuthStatus === true || scope.continue_on_auth_status === true,
       now: clock,
       reauthorize,
       executeProbe: async ({ action, beforeSend }) => {
@@ -931,14 +979,13 @@ async function runHttpAuthedCampaignRuntime({
             action.request_body,
             'probe',
           )
-          credentialValue = masterCredential === undefined
-            ? undefined
-            : Buffer.from(masterCredential)
+          credentialValue = await acquireActionCredential()
           const result = await dispatchHttpAuthedProbe({
             scope,
             action,
             expectedCampaignGrantSha256,
             credentialValue,
+            allowCredentialRotation,
             requestBodyBytes,
             now: clock(),
             transport: activeTransport,
@@ -975,9 +1022,7 @@ async function runHttpAuthedCampaignRuntime({
             action.rollback.request_body,
             'rollback',
           )
-          credentialValue = masterCredential === undefined
-            ? undefined
-            : Buffer.from(masterCredential)
+          credentialValue = await acquireActionCredential()
           return await runDeclaredHttpAuthedMutation({
             ledger,
             scope,
@@ -986,6 +1031,7 @@ async function runHttpAuthedCampaignRuntime({
             expectedCampaignGrantSha256,
             operatorId,
             credentialValue,
+            allowCredentialRotation,
             requestBodyBytes,
             rollbackBodyBytes,
             now: clock,
@@ -1015,9 +1061,7 @@ async function runHttpAuthedCampaignRuntime({
             action.rollback.request_body,
             'rollback',
           )
-          credentialValue = masterCredential === undefined
-            ? undefined
-            : Buffer.from(masterCredential)
+          credentialValue = await acquireActionCredential()
           return await recoverDeclaredHttpAuthedMutation({
             ledger,
             scope,
@@ -1025,6 +1069,7 @@ async function runHttpAuthedCampaignRuntime({
             existingLease: lease,
             expectedCampaignGrantSha256,
             credentialValue,
+            allowCredentialRotation,
             rollbackBodyBytes,
             now: clock,
             transport: createProtectedMutationTransport({

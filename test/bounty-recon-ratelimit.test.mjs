@@ -76,3 +76,20 @@ test('there is no burst allowance beyond a single token', async () => {
   await limiter.acquire()
   assert.equal(clock.elapsed(), 60_100, 'second token still paid its 100ms')
 })
+
+test('concurrent callers reserve distinct interval slots atomically without bursting', async () => {
+  let millis = 0
+  const sleepWaits = []
+  const limiter = createRateLimiter({
+    ratePerSecond: 5,
+    now: () => millis,
+    sleep: async (ms) => {
+      sleepWaits.push(ms)
+      await Promise.resolve()
+    },
+  })
+  await Promise.all([limiter.acquire(), limiter.acquire(), limiter.acquire()])
+  assert.deepEqual(sleepWaits, [200, 400])
+  assert.equal(limiter.stats().issued, 3)
+  assert.equal(limiter.stats().waitedMs, 600)
+})

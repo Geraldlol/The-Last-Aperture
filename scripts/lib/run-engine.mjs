@@ -54,6 +54,14 @@ import { PLATFORM_VERSION } from './version.mjs'
 export { PLATFORM_VERSION }
 export const RUN_SCHEMA_VERSION = '7.0.0'
 export const DEFAULT_CLOSURE_MAX_ROUNDS = 3
+export const PUBLIC_ENTRYPOINT_REACHABILITY = Object.freeze([
+  'exported-entrypoint',
+  'public-api',
+])
+
+export function isPublicEntrypointReachability(value) {
+  return PUBLIC_ENTRYPOINT_REACHABILITY.includes(value)
+}
 
 const UNAVAILABLE_COMPLETENESS_INPUTS = Object.freeze({
   schema_version: '1.0.0',

@@ -55,10 +55,19 @@ const MARKDOWN_PUNCTUATION = new Set([
 // gated priority — what to act on first. `claimedSeverityOf` is how bad the
 // finding is if it is real. Reporting only the former tells a reader a claimed
 // Critical is moderate, when what is actually true is that it is unproven.
-function severityOf(finding) {
-  return hasAuthenticatedTriage(finding)
-    ? finding.effective_severity ?? finding.claimed_impact_severity ?? 'Info'
-    : finding.claimed_impact_severity ?? finding.effective_severity ?? 'Info'
+export function severityOf(finding) {
+  if (!hasAuthenticatedTriage(finding) && !hasAuthenticatedVerification(finding)) {
+    return finding.claimed_impact_severity ?? finding.effective_severity ?? 'Info'
+  }
+  let effective = finding.effective_severity ?? finding.claimed_impact_severity ?? 'Info'
+  if (
+    /^\s*(?:unknown|contingent)/i.test(String(finding.reachable_from ?? ''))
+    || ['T0', 'T3'].includes(finding.proof_tier)
+    || ['UNPROVEN', 'INCONCLUSIVE'].includes(finding.verification_status)
+  ) {
+    if (HIGH_IMPACT_SEVERITIES.has(effective)) effective = 'Medium'
+  }
+  return effective
 }
 
 function claimedSeverityOf(finding) {
@@ -284,7 +293,8 @@ function remediationDetail(finding) {
 }
 
 function isUnverifiedHighImpactClaim(finding) {
-  return HIGH_IMPACT_SEVERITIES.has(finding.claimed_impact_severity)
+  return isSurvivingFinding(finding)
+    && HIGH_IMPACT_SEVERITIES.has(finding.claimed_impact_severity)
     && !(
       finding.verification_status === 'CONFIRMED'
       && hasAuthenticatedVerification(finding)

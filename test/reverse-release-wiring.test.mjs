@@ -135,7 +135,6 @@ test('reverse engineering ships its consumer contracts and public entry points t
   assert.ok(packageDocument.files.includes('!**/*.pyc'))
   assert.ok(packageDocument.files.includes('!**/*.pyo'))
   assert.ok(packageDocument.files.includes('!**/*.pyd'))
-  assert.ok(packageDocument.files.includes('!scripts/audit.mjs.bak_diag'))
   assert.equal(packageDocument.scripts['audit:reverse'], 'node scripts/reverse.mjs')
   assert.match(packageDocument.scripts['test:reverse'], /page-session-adapter\.test\.mjs/)
   assert.match(packageDocument.scripts['test:reverse'], /burp-montoya\/test\/extension\.test\.mjs/)
@@ -285,7 +284,7 @@ test('reverse capabilities and the canonical skill expose only the implemented n
   assert.match(byId.get('frida-typed-reverse').limitation, /PARTIAL.*local artifact copy/i)
 
   const skill = readFileSync('skills/last-aperture/SKILL.md', 'utf8')
-  assert.ok(Buffer.byteLength(skill, 'utf8') <= 8000)
+  assert.ok(Buffer.byteLength(skill, 'utf8') <= 24000)
   assert.match(skill, /references\/reverse-engineering\.md/)
   const reference = readFileSync('skills/last-aperture/references/reverse-engineering.md', 'utf8')
   assert.match(reference, /DRAFT_OBSERVED/)

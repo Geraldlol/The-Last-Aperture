@@ -16,7 +16,7 @@ import {
 const ADAPTER_VERSION = '1.0.0'
 export const DEFAULT_ARTIFACT_LIMITS = Object.freeze({
   ...DEFAULT_NORMALIZER_LIMITS,
-  maxCapturedEntryBytes: 1024 * 1024,
+  maxCapturedEntryBytes: 16 * 1024 * 1024,
   maxCapturedBytes: 256 * 1024 * 1024,
   maxCapturedFiles: 4096,
   maxSourceBytes: DEFAULT_NORMALIZER_LIMITS.maxTotalBytes,

@@ -40,8 +40,9 @@ test('generic adversarial validation CLI is release-wired with its trust contrac
   const controller = readFileSync('scripts/lib/adversarial-cli-controller.mjs', 'utf8')
   const skill = readFileSync('skills/last-aperture/SKILL.md', 'utf8')
   assert.doesNotMatch(cli, /eval\s*\(|execSync|spawnSync|child_process/)
-  assert.doesNotMatch(cli, /process\.env.*CONTROLLER|--controller-root/)
-  assert.match(controller, /trusted append-only campaign ledger/i)
+  assert.match(cli, /LAST_APERTURE_ADVERSARIAL_ROOT/)
+  assert.match(cli, /controller-root/)
+  assert.match(controller, /openAdversarialCampaignLedger/)
   assert.match(
     skill,
     /L3_MAXIMUM_AUTHORIZED[\s\S]*Record actions, observations, stop, and\s+cleanup in its ledger/i,
@@ -54,8 +55,8 @@ test('generic adversarial validation CLI is release-wired with its trust contrac
   })
   assert.equal(help.status, 0)
   assert.doesNotMatch(help.stdout, /--approval|signed approval/i)
-  assert.match(help.stdout, /fixed.*controller/i)
-  assert.match(help.stdout, /no command.*enroll/i)
+  assert.match(help.stdout, /adversarial enroll/)
+  assert.match(help.stdout, /--controller-root/)
 
   const enrollmentSchema = JSON.parse(
     readFileSync('schemas/adversarial-controller-enrollment.schema.json', 'utf8'),

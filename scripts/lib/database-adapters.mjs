@@ -240,8 +240,10 @@ export function validateDatabaseAdapterManifest(manifest) {
     if (policy.unknown_value !== 'unknown') {
       errors.push('routing_policy.unknown_value must be "unknown"')
     }
+    if (typeof policy.require_engine_version !== 'boolean') {
+      errors.push('routing_policy.require_engine_version must be a boolean')
+    }
     for (const field of [
-      'require_engine_version',
       'require_deployment_variant',
       'require_detection_evidence',
     ]) {
@@ -511,7 +513,10 @@ function normalizeProfileValue(value) {
   return typeof value === 'string' ? value.trim().toLowerCase() : value
 }
 
-export function routeDatabaseAdapter(profile, { manifest = databaseAdapterManifest } = {}) {
+export function routeDatabaseAdapter(
+  profile,
+  { manifest = databaseAdapterManifest, semanticSensitivity } = {},
+) {
   if (manifest !== databaseAdapterManifest) assertValidDatabaseAdapterManifest(manifest)
   const index = manifest === databaseAdapterManifest ? defaultIndex : buildManifestIndex(manifest)
   const reasons = []
@@ -555,17 +560,23 @@ export function routeDatabaseAdapter(profile, { manifest = databaseAdapterManife
     ))
   }
 
-  const missingEngineVersion = !isNonEmptyString(engineVersion)
-    || engineVersion.trim().toLowerCase() === manifest.routing_policy.unknown_value
+  const normalizedSensitivity = typeof semanticSensitivity === 'string'
+    ? normalizeProfileValue(semanticSensitivity)
+    : undefined
+  const requiresConcreteVersion = manifest.routing_policy.require_engine_version === true
+    || normalizedSensitivity === 'version-sensitive'
+  const explicitUnknownEngineVersion = isNonEmptyString(engineVersion)
+    && engineVersion.trim().toLowerCase() === manifest.routing_policy.unknown_value
+  const missingEngineVersion = !isNonEmptyString(engineVersion) || explicitUnknownEngineVersion
   const unresolvedEngineVersion = !missingEngineVersion
     && isUnresolvedDatabaseDescriptor(engineVersion)
-  if (missingEngineVersion) {
+  if (!isNonEmptyString(engineVersion) || (explicitUnknownEngineVersion && requiresConcreteVersion)) {
     reasons.push(reason(
       'unknown-engine-version',
       'engine_version',
       'an established engine or managed-service version marker is required',
     ))
-  } else if (unresolvedEngineVersion || !isDefensibleEngineVersion(engineVersion)) {
+  } else if (!explicitUnknownEngineVersion && (unresolvedEngineVersion || !isDefensibleEngineVersion(engineVersion))) {
     reasons.push(reason(
       'unresolved-engine-version',
       'engine_version',
@@ -679,6 +690,16 @@ export function routeDatabaseAdapter(profile, { manifest = databaseAdapterManife
       `${deploymentVariant} normalized to ${canonicalVariant}`,
     ))
   }
+  const canonicalEngineVersion = explicitUnknownEngineVersion
+    ? manifest.routing_policy.unknown_value
+    : engineVersion
+  if (explicitUnknownEngineVersion) {
+    normalizedReasons.push(reason(
+      'engine-version-unknown-stable-only',
+      'engine_version',
+      'engine_version is unknown; only stable and deployment-sensitive adapter rules may be routed without a concrete version',
+    ))
+  }
 
   return deepFreeze({
     adapter_id: adapter.adapter_id,
@@ -690,7 +711,7 @@ export function routeDatabaseAdapter(profile, { manifest = databaseAdapterManife
     can_clear: false,
     can_confirm: false,
     engine: adapter.engine,
-    engine_version: engineVersion,
+    engine_version: canonicalEngineVersion,
     deployment_variant: canonicalVariant,
     reasons: normalizedReasons,
   })
@@ -713,7 +734,7 @@ function semanticError(code, field, detail) {
 
 export function validateDatabaseSemanticMetadata(
   metadata,
-  { manifest = databaseAdapterManifest, asOf = new Date() } = {},
+  { manifest = databaseAdapterManifest, asOf = new Date(), engineVersion, profile } = {},
 ) {
   if (manifest !== databaseAdapterManifest) assertValidDatabaseAdapterManifest(manifest)
   const index = manifest === databaseAdapterManifest ? defaultIndex : buildManifestIndex(manifest)
@@ -751,6 +772,26 @@ export function validateDatabaseSemanticMetadata(
       'semantic_sensitivity',
       'semantic sensitivity is missing or unsupported',
     ))
+  }
+  const observedEngineVersion = engineVersion !== undefined
+    ? engineVersion
+    : profile?.engine_version
+  if (sensitivity === 'version-sensitive' && observedEngineVersion !== undefined) {
+    const trimmedVersion = typeof observedEngineVersion === 'string'
+      ? observedEngineVersion.trim()
+      : ''
+    if (
+      !isNonEmptyString(trimmedVersion)
+      || trimmedVersion.toLowerCase() === manifest.routing_policy.unknown_value
+      || isUnresolvedDatabaseDescriptor(trimmedVersion)
+      || !isDefensibleEngineVersion(trimmedVersion)
+    ) {
+      errors.push(semanticError(
+        'unknown-engine-version-for-version-sensitive-rule',
+        'semantic_sensitivity',
+        'version-sensitive semantic claims require a concrete, defensible engine_version',
+      ))
+    }
   }
 
   const metadataRequired = manifest.semantic_metadata.required_for.includes(sensitivity)

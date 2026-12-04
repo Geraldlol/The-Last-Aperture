@@ -31,7 +31,11 @@ import {
   synthesizeStoreProfiles,
 } from './store-synthesis.mjs'
 import { validateDatabaseConformanceEvidence } from './database-conformance-contracts.mjs'
-import { isSurvivingFinding } from './findings.mjs'
+import {
+  hasAuthenticatedTriage,
+  hasAuthenticatedVerification,
+  isSurvivingFinding,
+} from './findings.mjs'
 
 const FINDING_SCHEMA_URL = new URL('../../schemas/finding.schema.json', import.meta.url)
 const STORE_PROFILE_SCHEMA_URL = new URL('../../schemas/store-profile.schema.json', import.meta.url)
@@ -109,6 +113,7 @@ const PROOF_FIELDS = new Set([
   'command',
   'pre_result',
   'post_result',
+  'remediation',
   'reason',
   'blocking_reason',
 ])
@@ -1144,6 +1149,8 @@ function transitionInvariantErrors(previous, next) {
 
   const previousStage = inferFindingStage(previous)
   const nextStage = inferFindingStage(next)
+  const authenticatedTriage = hasAuthenticatedTriage(next)
+  const authenticatedVerification = hasAuthenticatedVerification(next)
   const authorizedChainElevation = (
     previousStage === 2
     && nextStage === 2
@@ -1167,6 +1174,31 @@ function transitionInvariantErrors(previous, next) {
 
   for (const [key, previousValue] of Object.entries(previous)) {
     if (!hasOwn(next, key)) {
+      if (
+        authenticatedTriage
+        && (nextStage === 2 || nextStage === 3)
+        && (
+          (key === 'drop_reason' && next.triage_disposition !== 'dropped')
+          || (key === 'merged_into_candidate_id' && next.triage_disposition !== 'merged')
+          || (
+            (key === 'contingent_fact' || key === 'contingent_query')
+            && !/^contingent:/u.test(String(next.reachable_from ?? ''))
+          )
+        )
+      ) {
+        continue
+      }
+      if (
+        authenticatedVerification
+        && nextStage === 3
+        && (
+          (key === 'blocking_reason' && next.verification_status !== 'UNPROVEN')
+          || (key === 'reason' && next.verification_status === 'CONFIRMED')
+          || (key === 'disproof_basis' && next.verification_status !== 'DISPROVED')
+        )
+      ) {
+        continue
+      }
       addError(
         errors,
         'FIELD_REMOVED',
@@ -1206,6 +1238,29 @@ function transitionInvariantErrors(previous, next) {
     ) {
       continue
     }
+    if (
+      authenticatedTriage
+      && (nextStage === 2 || nextStage === 3)
+      && [
+        'effective_severity',
+        'triage_disposition',
+        'triage_authority',
+        'drop_reason',
+        'merged_into_candidate_id',
+        'reachable_from',
+        'contingent_fact',
+        'contingent_query',
+      ].includes(key)
+    ) {
+      continue
+    }
+    if (
+      authenticatedVerification
+      && nextStage === 3
+      && PROOF_FIELDS.has(key)
+    ) {
+      continue
+    }
 
     addError(
       errors,
@@ -1220,6 +1275,13 @@ function transitionInvariantErrors(previous, next) {
   const addedKeys = Object.keys(next).filter((key) => !hasOwn(previous, key))
   if (previousStage >= 2) {
     for (const key of addedKeys.filter((field) => STAGE_ONE_FIELDS.has(field))) {
+      if (
+        authenticatedTriage
+        && ['contingent_fact', 'contingent_query'].includes(key)
+        && /^contingent:/u.test(String(next.reachable_from ?? ''))
+      ) {
+        continue
+      }
       addError(
         errors,
         'LATE_CLAIM_FIELD',
@@ -1230,6 +1292,12 @@ function transitionInvariantErrors(previous, next) {
   }
   if (previousStage >= 3) {
     for (const key of addedKeys.filter((field) => TRIAGE_FIELDS.has(field))) {
+      if (
+        authenticatedTriage
+        && ['triage_authority', 'drop_reason', 'merged_into_candidate_id'].includes(key)
+      ) {
+        continue
+      }
       addError(
         errors,
         'LATE_TRIAGE_FIELD',
@@ -1240,7 +1308,7 @@ function transitionInvariantErrors(previous, next) {
   }
 
   const addedProofArgument = addedKeys.some((key) => PROOF_FIELDS.has(key) && key !== 'existence_check')
-  if (!hasOwn(previous, 'existence_check') && addedProofArgument) {
+  if (!hasOwn(previous, 'existence_check') && addedProofArgument && !authenticatedVerification) {
     addError(
       errors,
       'EXISTENCE_CHECK_NOT_FIRST',

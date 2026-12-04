@@ -13,7 +13,15 @@ function trackedPayloads() {
   const gitPaths = (args) => execFileSync(
     'git',
     [...args, 'fixtures/vulnerable', 'fixtures/clean'],
-    { cwd: ROOT, encoding: 'utf8' },
+    {
+      cwd: ROOT,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+        GIT_CONFIG_NOSYSTEM: '1',
+      },
+    },
   )
     .trim()
     .split(/\r?\n/)

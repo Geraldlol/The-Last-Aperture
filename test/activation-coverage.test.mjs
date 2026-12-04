@@ -1467,7 +1467,14 @@ function fixtureIndex() {
   const trackedPaths = execFileSync(
     'git',
     ['ls-files', 'fixtures/vulnerable', 'fixtures/clean'],
-    { encoding: 'utf8' },
+    {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+        GIT_CONFIG_NOSYSTEM: '1',
+      },
+    },
   )
     .trim()
     .split(/\r?\n/)

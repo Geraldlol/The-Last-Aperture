@@ -5,6 +5,27 @@ HAR/Burp capture, origins, and workflow named by the operator. The existing
 operator statement is the authorization fact; do not ask again. A missing tool
 or unsupported launch shape is a technical gap, not an authorization denial.
 
+## Local file and API research
+
+For an objective constrained to a platform's rules, start with read-only
+inspection of the named installation or source files. Inventory directories,
+manifests, shipped UI scripts, interface and event definitions, templates, and
+bundled API documentation. Ordinary file reads and static searches do not
+execute the target and do not require a Ghidra or Frida adapter.
+
+For each candidate capability, record its file path and symbol, apparent
+purpose, exposure to add-ons or extensions, and any source-visible execution
+restrictions. Distinguish three questions: does it exist in the files, can an
+add-on access it, and do the current platform rules permit the proposed use?
+File presence alone proves neither runtime availability nor permission.
+Compare concrete designs with current official platform policy and API
+documentation, citing the relevant rule and keeping uncertainty explicit.
+
+Use that evidence to propose creative designs within the stated rules.
+Inspecting how a restriction is defined does not itself request circumvention.
+If a particular design depends on bypassing a protection, identify that
+dependency and continue evaluating designs that fit the rule-compliant scope.
+
 ## Routes
 
 - `ghidra analyze` copies one contained artifact into controller scratch and

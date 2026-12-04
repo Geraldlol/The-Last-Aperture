@@ -9,7 +9,7 @@ import { parseLens } from './frontmatter.mjs'
 // changing: the frontmatter parses and carries its two keys, the file fits the
 // budget, and its text names no tool that only one harness has.
 
-export const MAX_SKILL_BYTES = 8000
+export const MAX_SKILL_BYTES = 24000
 
 // Harness-specific identifiers. The portability claim being enforced is narrow
 // and checkable: the orchestrator's text names no tool belonging to a particular

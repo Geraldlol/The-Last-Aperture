@@ -14,7 +14,7 @@ const REVISION_SCHEMA_URL = new URL(
 )
 export const OPERATOR_SCOPE_DECISION_STATEMENT = 'I confirm this exact scope decision.'
 const OPERATOR_AUTHORITY_BASIS = 'OPERATOR_DECLARATION_ACCEPTED_AS_FACT'
-const MAX_SCOPE_DECISION_AGE_MS = 5 * 60 * 1000
+export const MAX_SCOPE_DECISION_AGE_MS = 24 * 60 * 60 * 1000
 const DELTA_CATEGORIES = Object.freeze([
   'targets',
   'paths',
@@ -361,7 +361,7 @@ function assertStrictNarrowing(requested, approved) {
   return approvedDelta
 }
 
-function assertDecisionSemantics(request, decision) {
+function assertDecisionSemantics(request, decision, maxAgeMs = MAX_SCOPE_DECISION_AGE_MS) {
   if (
     decision.request_id !== request.request_id
     || decision.request_sha256 !== request.request_sha256
@@ -382,10 +382,10 @@ function assertDecisionSemantics(request, decision) {
       'operator decision cannot predate the scope request',
     )
   }
-  if (validUntil !== decidedAt + MAX_SCOPE_DECISION_AGE_MS) {
+  if (validUntil <= decidedAt || validUntil > decidedAt + maxAgeMs) {
     throw contractError(
       'ADVERSARIAL_SCOPE_DECISION_WINDOW_INVALID',
-      'operator scope decisions have one fixed five-minute controller-ingress window',
+      'operator scope decision validity window exceeds the allowed controller-ingress window',
     )
   }
   const accepts = ['APPROVE', 'NARROW'].includes(decision.disposition)
@@ -471,6 +471,7 @@ export function createAdversarialScopeDecision(options) {
     statement = OPERATOR_SCOPE_DECISION_STATEMENT,
     approvedDelta,
     attackPlanSha256,
+    maxAgeMs = MAX_SCOPE_DECISION_AGE_MS,
   } = options ?? {}
   assertValidAdversarialScopeRequest(request)
   const decidedAtEpoch = exactTimestamp(decidedAt, 'decision.decided_at')
@@ -507,7 +508,7 @@ export function createAdversarialScopeDecision(options) {
     disposition,
     rationale,
     decided_at: decidedAt,
-    valid_until: new Date(decidedAtEpoch + MAX_SCOPE_DECISION_AGE_MS).toISOString(),
+    valid_until: new Date(decidedAtEpoch + maxAgeMs).toISOString(),
     operator_id: operatorId,
     authorization_reference: authorizationReference,
     statement,
@@ -528,12 +529,17 @@ export function createAdversarialScopeDecision(options) {
     'ADVERSARIAL_SCOPE_DECISION_SCHEMA_INVALID',
     'adversarial scope decision',
   )
-  assertDecisionSemantics(request, decision)
+  assertDecisionSemantics(request, decision, maxAgeMs)
   assertDecisionCurrent(decision, now)
   return deepFreeze(decision)
 }
 
-export function verifyAdversarialScopeDecision({ request, decision, now } = {}) {
+export function verifyAdversarialScopeDecision({
+  request,
+  decision,
+  now,
+  maxAgeMs = MAX_SCOPE_DECISION_AGE_MS,
+} = {}) {
   assertValidAdversarialScopeRequest(request)
   assertSchema(
     validateDecisionSchema,
@@ -550,7 +556,7 @@ export function verifyAdversarialScopeDecision({ request, decision, now } = {}) 
       'scope decision must contain the exact affirmative controller statement and authority basis',
     )
   }
-  assertDecisionSemantics(request, decision)
+  assertDecisionSemantics(request, decision, maxAgeMs)
   if (now !== undefined) assertDecisionCurrent(decision, now)
   return decision
 }

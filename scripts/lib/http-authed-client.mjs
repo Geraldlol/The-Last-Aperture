@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer'
 import { lookup as nodeDnsLookup } from 'node:dns'
 import { request as nodeHttpsRequest } from 'node:https'
+import { decodeHttpBody, parseContentEncodings } from './core/http-decompress.mjs'
 import {
   httpAuthedAuthorizationEvidence,
   isHttpAuthedBrowserSessionCredential,
@@ -102,8 +103,9 @@ function exactBytes(value, label, maxBytes, {
   return bytes
 }
 
-function credentialHeaders(scope, credentialBytes) {
-  if (sha256Hex(credentialBytes) !== scope.credential.binding_sha256) {
+function credentialHeaders(scope, credentialBytes, allowCredentialRotation = false) {
+  const skipBinding = allowCredentialRotation === true || scope.credential?.allow_rotation === true
+  if (!skipBinding && sha256Hex(credentialBytes) !== scope.credential.binding_sha256) {
     throw clientError(
       'HTTP_AUTHED_CREDENTIAL_BINDING_MISMATCH',
       'credential value does not match the sealed credential binding digest',
@@ -570,6 +572,7 @@ export async function dispatchHttpAuthedProbe({
   action,
   expectedCampaignGrantSha256,
   credentialValue,
+  allowCredentialRotation = false,
   requestBodyBytes,
   beforeSend,
   responseObserver,
@@ -636,7 +639,7 @@ export async function dispatchHttpAuthedProbe({
         ? {}
         : {
             'user-agent': `red-team-audit-http-authed/${PLATFORM_SERIES}`,
-            ...credentialHeaders(scope, credentialBytes),
+            ...credentialHeaders(scope, credentialBytes, allowCredentialRotation),
           }),
       ...(body === null
         ? {}
@@ -654,14 +657,51 @@ export async function dispatchHttpAuthedProbe({
       const boundedResponseObserver = observation === undefined && responseObserver === undefined
         ? undefined
         : async (input) => {
+          const inputHeaders = Array.isArray(input?.headers)
+            ? input.headers.filter((header) => (
+                header && OBSERVABLE_RESPONSE_HEADERS.has(header.name)
+              ))
+            : []
+          const rawChunks = Array.isArray(input?.bodyChunks) ? input.bodyChunks : []
+          let observedHeaders = inputHeaders
+          let activeBodyChunks = rawChunks
+          let decodedBodyBuffer = null
+          const encodingValues = inputHeaders
+            .filter(({ name }) => name === 'content-encoding')
+            .map(({ value }) => String(value ?? '').trim())
+            .filter(Boolean)
+          if (encodingValues.length > 0 && rawChunks.length > 0) {
+            const combinedEncoding = encodingValues.join(', ')
+            let shouldDecode = false
+            try {
+              shouldDecode = parseContentEncodings(combinedEncoding).length > 0
+            } catch {
+              shouldDecode = false
+            }
+            if (shouldDecode) {
+              const joinedRaw = Buffer.concat(rawChunks.map((chunk) => Buffer.from(chunk)))
+              try {
+                decodedBodyBuffer = decodeHttpBody(joinedRaw, combinedEncoding, {
+                  maxOutputBytes: scope.limits.max_response_bytes,
+                })
+                for (const chunk of rawChunks) eraseBytes(chunk)
+                activeBodyChunks = [decodedBodyBuffer]
+                observedHeaders = inputHeaders.map((header) => (
+                  header.name === 'content-encoding'
+                    ? { name: 'content-encoding', value: 'identity' }
+                    : header
+                ))
+              } catch {
+                decodedBodyBuffer = null
+              } finally {
+                joinedRaw.fill(0)
+              }
+            }
+          }
           const observed = {
             status: input?.status,
-            headers: Array.isArray(input?.headers)
-              ? input.headers.filter((header) => (
-                  header && OBSERVABLE_RESPONSE_HEADERS.has(header.name)
-                ))
-              : [],
-            bodyChunks: Array.isArray(input?.bodyChunks) ? input.bodyChunks : [],
+            headers: observedHeaders,
+            bodyChunks: activeBodyChunks,
           }
           let handedOff = false
           try {
@@ -694,6 +734,9 @@ export async function dispatchHttpAuthedProbe({
               for (const chunk of observed.bodyChunks) {
                 eraseBytes(chunk)
               }
+            }
+            if (!handedOff && decodedBodyBuffer !== null) {
+              eraseBytes(decodedBodyBuffer)
             }
           }
         }

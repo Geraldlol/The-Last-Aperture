@@ -17,10 +17,21 @@ test('a digest-pinned reference parses into its parts', () => {
   assert.equal(parsed.canonical, `registry.example.com/example/application@${DIGEST}`)
 })
 
-test('a registry port survives while a tag does not', () => {
+test('a registry port survives while a tag@digest reference strips its tag to canonical repository@digest', () => {
   const parsed = parsePinnedImageReference(`registry.example.com:5000/example/application@${DIGEST}`)
   assert.equal(parsed.registry, 'registry.example.com:5000')
   assert.equal(parsed.repository, 'example/application')
+
+  const taggedWithRegistry = parsePinnedImageReference(`registry.example.com:5000/example/application:v2.1.0@${DIGEST}`)
+  assert.equal(taggedWithRegistry.registry, 'registry.example.com:5000')
+  assert.equal(taggedWithRegistry.repository, 'example/application')
+  assert.equal(taggedWithRegistry.digest, DIGEST)
+  assert.equal(taggedWithRegistry.canonical, `registry.example.com:5000/example/application@${DIGEST}`)
+
+  const taggedDockerHub = parsePinnedImageReference(`library/alpine:3.20@${DIGEST}`)
+  assert.equal(taggedDockerHub.registry, 'docker.io')
+  assert.equal(taggedDockerHub.repository, 'library/alpine')
+  assert.equal(taggedDockerHub.canonical, `library/alpine@${DIGEST}`)
 })
 
 test('a tag is not an identity and is refused', () => {

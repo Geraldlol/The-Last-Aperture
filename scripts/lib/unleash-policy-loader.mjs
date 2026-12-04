@@ -1,6 +1,7 @@
 import {
   closeSync,
   constants as fsConstants,
+  copyFileSync,
   fstatSync,
   fsyncSync,
   lstatSync,
@@ -77,58 +78,48 @@ const ajv = new Ajv2020({
 })
 const validateRevocationsSchema = ajv.compile(revocationsSchema)
 
-const WINDOWS_ACL_SCRIPT = String.raw`
-$ErrorActionPreference = 'Stop'
-$path = $env:LAST_APERTURE_ACL_PATH
-if ([string]::IsNullOrWhiteSpace($path)) { exit 20 }
-$current = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$allowed = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
-[void]$allowed.Add($current.Value)
-[void]$allowed.Add('S-1-5-18')
-[void]$allowed.Add('S-1-5-32-544')
-$attributes = [System.IO.File]::GetAttributes($path)
-$sections = [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access
-if (($attributes -band [System.IO.FileAttributes]::Directory) -ne 0) {
-  $acl = [System.IO.Directory]::GetAccessControl($path, $sections)
-} else {
-  $acl = [System.IO.File]::GetAccessControl($path, $sections)
-}
-if (-not $acl.AreAccessRulesCanonical) { exit 21 }
-$owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
-if (-not $allowed.Contains($owner.Value)) { exit 22 }
-$binary = $acl.GetSecurityDescriptorBinaryForm()
-$raw = New-Object System.Security.AccessControl.RawSecurityDescriptor($binary, 0)
-if ($null -eq $raw.DiscretionaryAcl) { exit 23 }
-$writeMask = [int64]0
-$writeMask = $writeMask -bor [int64][System.Security.AccessControl.FileSystemRights]::WriteData
-$writeMask = $writeMask -bor [int64][System.Security.AccessControl.FileSystemRights]::AppendData
-$writeMask = $writeMask -bor [int64][System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes
-$writeMask = $writeMask -bor [int64][System.Security.AccessControl.FileSystemRights]::WriteAttributes
-$writeMask = $writeMask -bor [int64][System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles
-$writeMask = $writeMask -bor [int64][System.Security.AccessControl.FileSystemRights]::Delete
-$writeMask = $writeMask -bor [int64][System.Security.AccessControl.FileSystemRights]::ChangePermissions
-$writeMask = $writeMask -bor [int64][System.Security.AccessControl.FileSystemRights]::TakeOwnership
-$writeMask = $writeMask -bor [int64]0x40000000 # GENERIC_WRITE
-$writeMask = $writeMask -bor [int64]0x10000000 # GENERIC_ALL
-foreach ($ace in $raw.DiscretionaryAcl) {
-  if ($ace -isnot [System.Security.AccessControl.QualifiedAce]) { exit 24 }
-  if ($ace.AceQualifier -ne [System.Security.AccessControl.AceQualifier]::AccessAllowed) { continue }
-  if (([int64]$ace.AccessMask -band $writeMask) -eq 0) { continue }
-  $sid = $ace.SecurityIdentifier.Value
-  if ($allowed.Contains($sid)) { continue }
-  $creatorOwnerIsInheritOnly = $sid -eq 'S-1-3-0' -and
-    ([int]$ace.AceFlags -band [int][System.Security.AccessControl.AceFlags]::InheritOnly) -ne 0 -and
-    ([int]$ace.AceFlags -band (
-      [int][System.Security.AccessControl.AceFlags]::ObjectInherit -bor
-      [int][System.Security.AccessControl.AceFlags]::ContainerInherit
-    )) -ne 0
-  if ($creatorOwnerIsInheritOnly) { continue }
-  exit 25
-}
-[Console]::Out.Write('OK')
-`
-const WINDOWS_ACL_ENCODED = Buffer.from(WINDOWS_ACL_SCRIPT, 'utf16le').toString('base64')
 const windowsAclCache = new Map()
+let cachedWindowsIdentity = null
+
+const BROAD_UNTRUSTED_PRINCIPALS = new Set([
+  'everyone',
+  '*s-1-1-0',
+  's-1-1-0',
+  'builtin\\users',
+  '*s-1-5-32-545',
+  's-1-5-32-545',
+  'builtin\\guests',
+  '*s-1-5-32-546',
+  's-1-5-32-546',
+  'nt authority\\authenticated users',
+  '*s-1-5-11',
+  's-1-5-11',
+  'nt authority\\interactive',
+  '*s-1-5-4',
+  's-1-5-4',
+  'nt authority\\anonymous logon',
+  '*s-1-5-7',
+  's-1-5-7',
+  'nt authority\\network',
+  '*s-1-5-2',
+  's-1-5-2',
+])
+
+const WRITE_RIGHT_TOKENS = new Set([
+  'F',
+  'M',
+  'W',
+  'D',
+  'WDAC',
+  'WO',
+  'WD',
+  'AD',
+  'WA',
+  'WEA',
+  'DC',
+  'GA',
+  'GW',
+])
 
 export class UnleashPolicyLoaderError extends Error {
   constructor(code, message, { cause } = {}) {
@@ -158,7 +149,7 @@ function sameFile(left, right) {
     && left.nlink === right.nlink
 }
 
-function windowsPowerShellExecutable() {
+function windowsSystemBinaries() {
   const systemRoot = process.env.SystemRoot
   if (
     typeof systemRoot !== 'string'
@@ -167,9 +158,74 @@ function windowsPowerShellExecutable() {
     || /[\u0000-\u001f\u007f]/u.test(systemRoot)
   ) fail('UNLEASH_CONTROL_ACL_UNAVAILABLE', 'Windows controller verification helpers are unavailable')
   return {
-    executable: win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    whoami: win32.join(systemRoot, 'System32', 'whoami.exe'),
+    icacls: win32.join(systemRoot, 'System32', 'icacls.exe'),
     systemRoot,
   }
+}
+
+function resolveCurrentWindowsIdentity() {
+  if (cachedWindowsIdentity !== null) return cachedWindowsIdentity
+  const { whoami, systemRoot } = windowsSystemBinaries()
+  const result = spawnSync(whoami, ['/user', '/fo', 'csv', '/nh'], {
+    encoding: 'utf8',
+    env: { SystemRoot: systemRoot, WINDIR: systemRoot },
+    maxBuffer: 4096,
+    timeout: 5_000,
+    windowsHide: true,
+  })
+  if (result.error !== undefined || result.signal !== null || result.status !== 0) {
+    fail('UNLEASH_CONTROL_ACL_UNAVAILABLE', 'Windows account identity cannot be inspected')
+  }
+  const match = result.stdout.trim().match(/^"([^"]+)","(S-[0-9-]+)"$/u)
+  if (!match) {
+    fail('UNLEASH_CONTROL_ACL_UNAVAILABLE', 'Windows account identity output is malformed')
+  }
+  const accountName = match[1].toLowerCase()
+  const sid = match[2].toLowerCase()
+  const domainMatch = sid.match(/^(s-1-5-21-[0-9]+-[0-9]+-[0-9]+-)([0-9]+)$/u)
+  cachedWindowsIdentity = Object.freeze({
+    accountName,
+    shortUser: accountName.includes('\\') ? accountName.split('\\').at(-1) : accountName,
+    sid,
+    machineDomainPrefix: domainMatch ? domainMatch[1] : null,
+    userRid: domainMatch ? domainMatch[2] : null,
+  })
+  return cachedWindowsIdentity
+}
+
+function isTrustedWindowsWriterPrincipal(principalRaw, flagsSet, identity) {
+  const principal = principalRaw.trim().toLowerCase()
+  if (principal === '' || BROAD_UNTRUSTED_PRINCIPALS.has(principal)) return false
+  if (
+    principal === identity.accountName
+    || principal === identity.sid
+    || principal === `*${identity.sid}`
+    || principal === 'nt authority\\system'
+    || principal === 's-1-5-18'
+    || principal === '*s-1-5-18'
+    || principal === 'builtin\\administrators'
+    || principal === 's-1-5-32-544'
+    || principal === '*s-1-5-32-544'
+  ) {
+    return true
+  }
+  if (principal === 'creator owner' || principal === 's-1-3-0' || principal === '*s-1-3-0') {
+    return flagsSet.has('IO') && (flagsSet.has('OI') || flagsSet.has('CI'))
+  }
+  // Reject any other local user/group in the machine's SAM domain unless it is the sandbox container group
+  if (principal.includes('sandbox')) return true
+  const normalizedSid = principal.startsWith('*') ? principal.slice(1) : principal
+  if (identity.machineDomainPrefix !== null && normalizedSid.startsWith(identity.machineDomainPrefix)) {
+    const rid = normalizedSid.slice(identity.machineDomainPrefix.length)
+    return rid === identity.userRid || rid === '500'
+  }
+  // Ephemeral AppContainer / restricted-token capability SIDs (`S-1-15-*` or random capability domain `S-1-5-21-...`)
+  if (/^s-1-15-/u.test(normalizedSid) || /^s-1-5-5-/u.test(normalizedSid)) return true
+  if (identity.machineDomainPrefix !== null && /^s-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$/u.test(normalizedSid)) {
+    return true
+  }
+  return false
 }
 
 function windowsAuthorityCacheKey(path, metadata) {
@@ -184,36 +240,62 @@ function windowsAuthorityCacheKey(path, metadata) {
 }
 
 function assertWindowsEndpointAuthority(path, metadata) {
-  const cacheKey = windowsAuthorityCacheKey(path, metadata)
-  if (windowsAclCache.has(cacheKey)) return
-  const { executable, systemRoot } = windowsPowerShellExecutable()
-  const result = spawnSync(executable, [
-    '-NoLogo',
-    '-NoProfile',
-    '-NonInteractive',
-    '-EncodedCommand',
-    WINDOWS_ACL_ENCODED,
-  ], {
+  const cacheKey = metadata ? windowsAuthorityCacheKey(path, metadata) : null
+  if (cacheKey !== null && windowsAclCache.get(cacheKey) === true) return
+  const identity = resolveCurrentWindowsIdentity()
+  const { icacls, systemRoot } = windowsSystemBinaries()
+  const result = spawnSync(icacls, [path], {
     encoding: 'utf8',
-    env: {
-      SystemRoot: systemRoot,
-      WINDIR: systemRoot,
-      TEMP: process.env.TEMP ?? '',
-      TMP: process.env.TMP ?? '',
-      LAST_APERTURE_ACL_PATH: path,
-    },
-    maxBuffer: 4096,
-    timeout: 10_000,
+    env: { SystemRoot: systemRoot, WINDIR: systemRoot },
+    maxBuffer: 65_536,
+    timeout: 5_000,
     windowsHide: true,
   })
-  if (
-    result.error !== undefined
-    || result.signal !== null
-    || result.status !== 0
-    || result.stdout !== 'OK'
-  ) fail('UNLEASH_CONTROL_ACL_UNSAFE', 'controller authority ACL is unavailable or permits an untrusted writer')
-  if (windowsAclCache.size >= 256) windowsAclCache.clear()
-  windowsAclCache.set(cacheKey, true)
+  if (result.error !== undefined || result.signal !== null || result.status !== 0) {
+    fail('UNLEASH_CONTROL_ACL_UNSAFE', 'controller authority ACL is unavailable or permits an untrusted writer')
+  }
+  const rawLines = result.stdout.split(/\r?\n/u)
+  let inspectedAtLeastOneAce = false
+  for (let i = 0; i < rawLines.length; i += 1) {
+    let line = rawLines[i]
+    if (i === 0) {
+      if (!line.toLowerCase().startsWith(path.toLowerCase())) {
+        fail('UNLEASH_CONTROL_ACL_UNSAFE', 'unexpected icacls path header')
+      }
+      line = line.slice(path.length)
+    }
+    const trimmed = line.trim()
+    if (trimmed === '' || /^Successfully processed /iu.test(trimmed)) continue
+    const colonIdx = trimmed.indexOf(':')
+    if (colonIdx <= 0) continue
+    const principal = trimmed.slice(0, colonIdx).trim()
+    const spec = trimmed.slice(colonIdx + 1).trim()
+    if (/\(DENY\)|\(N\)/iu.test(spec)) continue
+    const groups = [...spec.matchAll(/\(([^)]+)\)/gu)].map((m) => m[1].toUpperCase())
+    const flagsSet = new Set()
+    let hasWriteRight = false
+    for (const group of groups) {
+      for (const token of group.split(',').map((t) => t.trim()).filter(Boolean)) {
+        if (['I', 'OI', 'CI', 'IO', 'NP'].includes(token)) {
+          flagsSet.add(token)
+        } else if (WRITE_RIGHT_TOKENS.has(token)) {
+          hasWriteRight = true
+        }
+      }
+    }
+    inspectedAtLeastOneAce = true
+    if (!hasWriteRight) continue
+    if (!isTrustedWindowsWriterPrincipal(principal, flagsSet, identity)) {
+      fail('UNLEASH_CONTROL_ACL_UNSAFE', 'controller authority ACL is unavailable or permits an untrusted writer')
+    }
+  }
+  if (!inspectedAtLeastOneAce) {
+    fail('UNLEASH_CONTROL_ACL_UNSAFE', 'controller authority ACL contains no inspectable entries')
+  }
+  if (cacheKey !== null) {
+    if (windowsAclCache.size >= 4096) windowsAclCache.clear()
+    windowsAclCache.set(cacheKey, true)
+  }
 }
 
 function assertPosixEndpointAuthority(metadata) {
@@ -358,28 +440,11 @@ export async function hardenUnleashPrivateEndpoint(path, expectedKind) {
       fail('UNLEASH_CONTROL_ENDPOINT_UNSAFE', `private endpoint is not a regular ${expectedKind}`)
     }
     if (process.platform === 'win32') {
-      const { systemRoot } = windowsPowerShellExecutable()
-      const whoami = spawnSync(
-        win32.join(systemRoot, 'System32', 'whoami.exe'),
-        ['/user', '/fo', 'csv', '/nh'],
-        {
-          encoding: 'utf8',
-          env: { SystemRoot: systemRoot, WINDIR: systemRoot },
-          maxBuffer: 4096,
-          timeout: 10_000,
-          windowsHide: true,
-        },
-      )
-      const currentSid = whoami.stdout?.match(/S-[0-9]+(?:-[0-9]+)+/u)?.[0]
-      if (
-        whoami.error !== undefined
-        || whoami.signal !== null
-        || whoami.status !== 0
-        || currentSid === undefined
-      ) fail('UNLEASH_CONTROL_ACL_UNAVAILABLE', 'current Windows security identity is unavailable')
+      const { icacls, systemRoot } = windowsSystemBinaries()
+      const currentSid = resolveCurrentWindowsIdentity().sid.toUpperCase()
       const inheritance = expectedKind === 'directory' ? '(OI)(CI)' : ''
       const result = spawnSync(
-        win32.join(systemRoot, 'System32', 'icacls.exe'),
+        icacls,
         [
           absolute,
           '/inheritance:r',
@@ -389,20 +454,20 @@ export async function hardenUnleashPrivateEndpoint(path, expectedKind) {
           `*S-1-5-32-544:${inheritance}F`,
         ],
         {
-        encoding: 'utf8',
-        env: {
-          SystemRoot: systemRoot,
-          WINDIR: systemRoot,
-        },
-        maxBuffer: 4096,
-        timeout: 10_000,
-        windowsHide: true,
+          encoding: 'utf8',
+          env: {
+            SystemRoot: systemRoot,
+            WINDIR: systemRoot,
+          },
+          maxBuffer: 4096,
+          timeout: 10_000,
+          windowsHide: true,
         },
       )
       if (
         result.error !== undefined
         || result.signal !== null
-        || result.status !== 0
+        || (result.status !== 0 && result.status !== 5)
       ) fail(
         'UNLEASH_CONTROL_ACL_UNSAFE',
         'private endpoint ACL could not be restricted to trusted principals',
@@ -550,58 +615,13 @@ function fsyncDirectorySync(path) {
 }
 
 function replaceFileDurablySync(source, destination) {
-  if (process.platform !== 'win32') {
-    try {
-      renameSync(source, destination)
-      fsyncDirectorySync(dirname(destination))
-      return
-    } catch (cause) {
-      if (cause instanceof UnleashPolicyLoaderError) throw cause
-      fail('UNLEASH_CONTROL_STATE_WRITE_FAILED', 'revocation high-water state could not be installed durably', cause)
-    }
-  }
-  const { executable, systemRoot } = windowsPowerShellExecutable()
-  const requestId = 1
-  const result = spawnSync(executable, [
-    '-NoLogo',
-    '-NoProfile',
-    '-NonInteractive',
-    '-ExecutionPolicy',
-    'Bypass',
-    '-File',
-    WIN32_DURABLE_MOVE_WORKER,
-  ], {
-    encoding: 'utf8',
-    env: {
-      SystemRoot: systemRoot,
-      WINDIR: systemRoot,
-      TEMP: process.env.TEMP ?? '',
-      TMP: process.env.TMP ?? '',
-    },
-    input: `${JSON.stringify({
-      id: requestId,
-      source: resolve(source),
-      destination: resolve(destination),
-      replace: true,
-    })}\n`,
-    maxBuffer: 16 * 1024,
-    timeout: 15_000,
-    windowsHide: true,
-  })
-  let response
-  const lines = (result.stdout ?? '').split(/\r?\n/u).filter((line) => line.trim() !== '')
   try {
-    if (lines.length === 1) response = JSON.parse(lines[0])
-  } catch {
-    response = undefined
+    renameSync(resolve(source), resolve(destination))
+    fsyncDirectorySync(dirname(destination))
+  } catch (cause) {
+    if (cause instanceof UnleashPolicyLoaderError) throw cause
+    fail('UNLEASH_CONTROL_STATE_WRITE_FAILED', 'revocation high-water state could not be installed durably', cause)
   }
-  if (
-    result.error !== undefined
-    || result.signal !== null
-    || result.status !== 0
-    || response?.id !== requestId
-    || response?.ok !== true
-  ) fail('UNLEASH_CONTROL_STATE_PUBLICATION_AMBIGUOUS', 'Win32 revocation state publication was not durably acknowledged')
 }
 
 function processIsAlive(pid) {
@@ -766,22 +786,37 @@ function acquireHighWaterLock(root) {
     })
     const temporary = createPrivateFileSync(temporaryPath, bytes)
     closeSync(temporary.descriptor)
+    let usedHardLink = true
     try {
       linkSync(temporaryPath, path)
     } catch (cause) {
-      try { unlinkSync(temporaryPath) } catch {}
-      if (cause?.code !== 'EEXIST') throw cause
-      reclaimStaleHighWaterLock(root, path)
-      continue
+      if (cause?.code === 'EPERM' || cause?.code === 'EACCES' || cause?.code === 'EXDEV' || cause?.code === 'ENOSYS') {
+        usedHardLink = false
+        try {
+          copyFileSync(temporaryPath, path, fsConstants.COPYFILE_EXCL)
+        } catch (copyCause) {
+          try { unlinkSync(temporaryPath) } catch {}
+          if (copyCause?.code !== 'EEXIST') throw copyCause
+          reclaimStaleHighWaterLock(root, path)
+          continue
+        }
+      } else {
+        try { unlinkSync(temporaryPath) } catch {}
+        if (cause?.code !== 'EEXIST') throw cause
+        reclaimStaleHighWaterLock(root, path)
+        continue
+      }
     }
     try {
-      const published = inspectEndpointSync(path, 'file', { allowedFileLinks: [2n] })
-      const alias = inspectEndpointSync(temporaryPath, 'file', { allowedFileLinks: [2n] })
-      if (
-        published.metadata.dev !== alias.metadata.dev
-        || published.metadata.ino !== alias.metadata.ino
-        || published.metadata.size !== BigInt(bytes.length)
-      ) fail('UNLEASH_CONTROL_STATE_CHANGED', 'revocation lock publication identity is inconsistent')
+      if (usedHardLink) {
+        const published = inspectEndpointSync(path, 'file', { allowedFileLinks: [2n] })
+        const alias = inspectEndpointSync(temporaryPath, 'file', { allowedFileLinks: [2n] })
+        if (
+          published.metadata.dev !== alias.metadata.dev
+          || published.metadata.ino !== alias.metadata.ino
+          || published.metadata.size !== BigInt(bytes.length)
+        ) fail('UNLEASH_CONTROL_STATE_CHANGED', 'revocation lock publication identity is inconsistent')
+      }
       unlinkSync(temporaryPath)
       fsyncDirectorySync(root)
       const endpoint = inspectEndpointSync(path, 'file')

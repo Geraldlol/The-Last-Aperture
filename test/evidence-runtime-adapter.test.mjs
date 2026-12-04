@@ -126,11 +126,14 @@ test('run with a current confirmation produces a verifiable bundle', async () =>
   assert.equal(written.profile.evidence_context.evidence_class, 'live-runtime')
   assert.equal(written.profile.coverage_state, 'COVERED')
   const index = await readEvidenceIndex(written.directory)
-  assert.equal(index.locator_index_kind, 'unsupported')
-  assert.match(index.unsupported_reason, /provider evidence-byte delivery/i)
+  assert.equal(index.locator_index_kind, 'live-runtime-v1')
+  assert.equal(index.unreadable, false)
+  assert.equal(index.entries.length, 1)
+  assert.equal(index.entries[0].locator, 'observations/00.txt')
+  assert.equal(index.entries[0].operation_id, 'runtime.env-keys')
 })
 
-test('a real runtime bundle remains an explicit audit gap until bytes are delivered', async () => {
+test('a real runtime bundle delivers its live-runtime locator index in the job sidecar', async () => {
   const adapter = await adapterWithStub()
   const out = join(await mkdtemp(join(tmpdir(), 'rta-runtime-plan-')), 'ev')
   const written = await adapter.run(
@@ -161,11 +164,11 @@ test('a real runtime bundle remains an explicit audit gap until bytes are delive
       lens === 'web-and-api' && evidenceClass === 'live-runtime',
   )
   assert.ok(cells.length > 0)
-  assert.ok(cells.every(({ state }) => state === 'NOT_ASSESSED'))
   const sidecarEvidence = plan.jobSidecars
     .flatMap(({ evidence = [] }) => evidence)
     .find(({ evidence_context: context }) => context.evidence_id === 'prod-api-pod')
-  assert.equal(sidecarEvidence.locator_index_kind, 'unsupported')
+  assert.equal(sidecarEvidence.locator_index_kind, 'live-runtime-v1')
+  assert.equal(sidecarEvidence.entries[0].locator, 'observations/00.txt')
 })
 
 test('metadata-only drops every value even when the command returned them', async () => {
@@ -228,4 +231,43 @@ test('a phi_bearing acquisition marks the bundle', async () => {
   )
   assert.equal(written.profile.phi_bearing, true)
   assert.equal(written.profile.phi_scope, 'confirmed')
+})
+
+test('metadata-only read-file, list-directory, and process-list never leak non-KEY=VALUE secrets', async () => {
+  const secretOutputs = [
+    {
+      operation_id: 'runtime.read-file',
+      params: { path: '/etc/app/secrets.yaml' },
+      body: 'jwt_signing_key: super-secret-yaml-value\n{"phi_name":"Rosa Lee","mrn":"MRN-42"}\n',
+    },
+    {
+      operation_id: 'runtime.list-directory',
+      params: { path: '/var/data' },
+      body: 'drwxr-xr-x 2 app app 4096 Aug 8 14:22 export-Rosa-Lee-999111\n',
+    },
+    {
+      operation_id: 'runtime.process-list',
+      params: {},
+      body: '12 root 0:01 /usr/bin/app --api-token sk-live-987654321 --db-pass hunter2\n',
+    },
+  ]
+  for (const item of secretOutputs) {
+    const adapter = await adapterWithStub(item.body)
+    const out = join(await mkdtemp(join(tmpdir(), 'rta-runtime-redact-')), 'ev')
+    const written = await adapter.run(
+      await adapter.plan({
+        ...REQUEST,
+        operations: [{ operation_id: item.operation_id, params: item.params }],
+      }),
+      { out, authorizationConfirmed: true },
+    )
+    assert.equal(written.profile.phi_bearing, false)
+    const captured = await readFile(join(written.directory, 'payload', 'observations', '00.txt'), 'utf8')
+    const parsed = JSON.parse(captured)
+    assert.equal(parsed.redacted, true)
+    assert.equal(parsed.operation_id, item.operation_id)
+    for (const secret of ['super-secret-yaml-value', 'Rosa Lee', 'MRN-42', '999111', 'sk-live-987654321', 'hunter2']) {
+      assert.equal(captured.includes(secret), false, `${item.operation_id} leaked ${secret}`)
+    }
+  }
 })

@@ -159,3 +159,33 @@ test('it fetches only the approved url', async () => {
   })
   assert.deepEqual(seen, ['https://api.acme.example/'])
 })
+
+test('streams only a 64 KiB slice of HTML responses and cancels unbounded streams', async () => {
+  let reads = 0
+  let cancelled = false
+  const chunk = Buffer.from('<title>Bounded Title</title>' + 'a'.repeat(40 * 1024), 'utf8')
+  const probe = await probeHost({
+    approval: approvalFor('api.acme.example'),
+    limiter: countingLimiter(),
+    fetchImpl: async () => ({
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+      body: {
+        getReader() {
+          return {
+            async read() {
+              reads += 1
+              return { done: false, value: new Uint8Array(chunk) }
+            },
+            async cancel() {
+              cancelled = true
+            },
+          }
+        },
+      },
+    }),
+  })
+  assert.equal(probe.title, 'Bounded Title')
+  assert.equal(reads, 2)
+  assert.equal(cancelled, true)
+})

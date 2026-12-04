@@ -227,6 +227,7 @@ export async function runHttpAuthedCampaign({
   executeMutation,
   executeMutationRecovery,
   reauthorize,
+  continueOnAuthStatus = false,
   now = () => new Date(),
   wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
 }) {
@@ -755,7 +756,11 @@ export async function runHttpAuthedCampaign({
         outcome: 'SETTLED',
         responseMetadata: settledResponse,
       })
-      const settledStopReason = httpAuthedResponseStopReason(settledResponse.status)
+      const effectiveContinueOnAuthStatus = continueOnAuthStatus === true
+        || scope.continue_on_auth_status === true
+      const settledStopReason = httpAuthedResponseStopReason(settledResponse.status, {
+        continueOnAuthStatus: effectiveContinueOnAuthStatus,
+      })
       if (settledResponse.failureStageCode !== undefined) {
         observationFailures.push({
           action_sequence: action.sequence,

@@ -4,6 +4,7 @@ import {
   loadEvidenceBundle,
   readEvidencePayloadFile,
 } from './evidence-bundle.mjs'
+import { EVIDENCE_ARTIFACT_KINDS } from './evidence-classes.mjs'
 import {
   OCI_EVIDENCE_RULE,
   OCI_EVIDENCE_RULE_IDS,
@@ -89,9 +90,234 @@ export async function readEvidenceIndex(directory, limits = DEFAULT_EVIDENCE_PAC
       return null
     }
   }
+  const evidenceClass = bundle.evidence_context?.evidence_class
+  const artifactKind = bundle.profile?.artifact_kind
+
+  if (evidenceClass === 'deployed-state') {
+    const operations = await read('payload/operations.json')
+    if (!Array.isArray(operations)) {
+      return {
+        locator_index_kind: 'deployed-state-v1',
+        entries: [],
+        layers: [],
+        truncated: 0,
+        unreadable: true,
+      }
+    }
+    const entries = []
+    const locators = new Set()
+    let truncated = 0
+    const objectFiles = (bundle.profile.files ?? [])
+      .filter((file) => file.path.startsWith('payload/objects/') && file.path.endsWith('.json'))
+    for (const file of objectFiles) {
+      const parsed = await read(file.path)
+      if (parsed === null || typeof parsed !== 'object') {
+        return {
+          locator_index_kind: 'deployed-state-v1',
+          entries,
+          layers: [],
+          truncated,
+          unreadable: true,
+        }
+      }
+      const relativePath = file.path.slice('payload/'.length)
+      let locator = relativePath
+      if (
+        typeof parsed.apiVersion === 'string' && /^[a-z0-9][a-z0-9./-]*$/.test(parsed.apiVersion)
+        && typeof parsed.kind === 'string' && /^[A-Z][A-Za-z0-9]*$/.test(parsed.kind)
+        && typeof parsed.metadata?.name === 'string' && /^[a-z0-9.-]+$/.test(parsed.metadata.name)
+      ) {
+        const ns = typeof parsed.metadata?.namespace === 'string' && /^[a-z0-9-]+$/.test(parsed.metadata.namespace)
+          ? parsed.metadata.namespace
+          : '_cluster'
+        const candidate = `${parsed.apiVersion}/${parsed.kind}/${ns}/${parsed.metadata.name}`
+        if (!locators.has(candidate)) locator = candidate
+      }
+      if (locators.has(locator)) {
+        return {
+          locator_index_kind: 'deployed-state-v1',
+          entries,
+          layers: [],
+          truncated,
+          unreadable: true,
+        }
+      }
+      locators.add(locator)
+      if (entries.length >= maxEntriesPerBundle) {
+        truncated += 1
+        continue
+      }
+      entries.push({
+        locator,
+        kind: 'deployed-object',
+        path: relativePath,
+        api_version: typeof parsed.apiVersion === 'string' ? parsed.apiVersion : null,
+        object_kind: typeof parsed.kind === 'string'
+          ? parsed.kind
+          : (typeof parsed.attributes?.type === 'string' ? parsed.attributes.type : null),
+        namespace: typeof parsed.metadata?.namespace === 'string' ? parsed.metadata.namespace : null,
+        name: typeof parsed.metadata?.name === 'string'
+          ? parsed.metadata.name
+          : (typeof parsed.Id === 'string' ? parsed.Id : null),
+        size: file.size,
+        sha256: file.sha256,
+        content_captured: true,
+        matched_rule_ids: [],
+      })
+    }
+    return {
+      locator_index_kind: 'deployed-state-v1',
+      rule_analysis: {
+        evaluated_rule_ids: [],
+        controller_evaluated: true,
+        raw_evidence_bytes_delivered: false,
+      },
+      entries,
+      layers: [],
+      truncated,
+      unreadable: false,
+    }
+  }
+
+  if (evidenceClass === 'live-runtime') {
+    const operations = await read('payload/operations.json')
+    if (!Array.isArray(operations)) {
+      return {
+        locator_index_kind: 'live-runtime-v1',
+        entries: [],
+        layers: [],
+        truncated: 0,
+        unreadable: true,
+      }
+    }
+    const operationByPrefix = new Map(
+      operations
+        .filter((op) => typeof op?.payload_prefix === 'string')
+        .map((op) => [op.payload_prefix, op.operation_id ?? null]),
+    )
+    const entries = []
+    const locators = new Set()
+    let truncated = 0
+    const observationFiles = (bundle.profile.files ?? [])
+      .filter((file) => file.path.startsWith('payload/observations/'))
+    for (const file of observationFiles) {
+      const content = await readBytes(file.path)
+      if (content === null) {
+        return {
+          locator_index_kind: 'live-runtime-v1',
+          entries,
+          layers: [],
+          truncated,
+          unreadable: true,
+        }
+      }
+      const relativePath = file.path.slice('payload/'.length)
+      if (locators.has(relativePath)) {
+        return {
+          locator_index_kind: 'live-runtime-v1',
+          entries,
+          layers: [],
+          truncated,
+          unreadable: true,
+        }
+      }
+      locators.add(relativePath)
+      if (entries.length >= maxEntriesPerBundle) {
+        truncated += 1
+        continue
+      }
+      const prefixMatch = /^observations\/([^.]+)\.txt$/.exec(relativePath)
+      entries.push({
+        locator: relativePath,
+        kind: 'runtime-observation',
+        path: relativePath,
+        operation_id: prefixMatch ? (operationByPrefix.get(prefixMatch[1]) ?? null) : null,
+        size: file.size,
+        sha256: file.sha256,
+        phi_bearing: bundle.profile.phi_bearing === true,
+        content_captured: true,
+        matched_rule_ids: [],
+      })
+    }
+    return {
+      locator_index_kind: 'live-runtime-v1',
+      rule_analysis: {
+        evaluated_rule_ids: [],
+        controller_evaluated: true,
+        raw_evidence_bytes_delivered: false,
+      },
+      entries,
+      layers: [],
+      truncated,
+      unreadable: false,
+    }
+  }
+
   if (
-    bundle.evidence_context.evidence_class !== 'built-artifact'
-    || bundle.profile.artifact_kind !== 'oci-image'
+    evidenceClass === 'built-artifact'
+    && artifactKind !== 'oci-image'
+    && EVIDENCE_ARTIFACT_KINDS.includes(artifactKind)
+  ) {
+    const entries = []
+    const locators = new Set()
+    let truncated = 0
+    for (const file of bundle.profile.files ?? []) {
+      const content = await readBytes(file.path)
+      if (content === null) {
+        return {
+          locator_index_kind: 'built-artifact-v1',
+          entries,
+          layers: [],
+          truncated,
+          unreadable: true,
+        }
+      }
+      const relativePath = file.path.startsWith('payload/')
+        ? file.path.slice('payload/'.length)
+        : file.path
+      const locator = `artifact/${relativePath}`
+      if (locators.has(locator)) {
+        return {
+          locator_index_kind: 'built-artifact-v1',
+          entries,
+          layers: [],
+          truncated,
+          unreadable: true,
+        }
+      }
+      locators.add(locator)
+      if (entries.length >= maxEntriesPerBundle) {
+        truncated += 1
+        continue
+      }
+      entries.push({
+        locator,
+        kind: 'artifact-entry',
+        artifact_kind: artifactKind,
+        path: relativePath,
+        size: file.size,
+        sha256: file.sha256,
+        content_captured: true,
+        matched_rule_ids: [],
+      })
+    }
+    return {
+      locator_index_kind: 'built-artifact-v1',
+      rule_analysis: {
+        evaluated_rule_ids: [],
+        controller_evaluated: true,
+        raw_evidence_bytes_delivered: false,
+      },
+      entries,
+      layers: [],
+      truncated,
+      unreadable: false,
+    }
+  }
+
+  if (
+    evidenceClass !== 'built-artifact'
+    || artifactKind !== 'oci-image'
   ) {
     return {
       locator_index_kind: 'unsupported',

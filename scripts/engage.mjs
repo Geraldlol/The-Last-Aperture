@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 
+import { createHash } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import { lstat, open, realpath } from 'node:fs/promises'
 import { isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { TextDecoder } from 'node:util'
 
+import { probeProcessLiveness, readLinuxProcessStartTicks } from './lib/core/lock.mjs'
 import { assertLocalFilesystemEndpoint } from './lib/filesystem-endpoint.mjs'
 import { isMainModule } from './lib/main-module.mjs'
 import { terminalSafeJson, terminalSafeText } from './lib/terminal-text.mjs'
@@ -20,6 +22,8 @@ export const ENGAGE_HELP = `The Last Aperture unified engagement ${PLATFORM_VERS
 
 Usage:
   last-aperture engage unleash <target> [--json]
+  last-aperture engage policy init --origin <https://origin> [--origin <https://origin> ...] [--control-root <dir>] [--noise-profile <AUTO|AGGRESSIVE|BALANCED|CAUTIOUS>] [--environment <LAB|PRE_PRODUCTION|PRODUCTION|UNKNOWN>] [--risk-tolerance <HIGH|MODERATE|LOW|UNSPECIFIED>] [--ttl-hours <hours>] [--json]
+  last-aperture engage policy allow <https://origin> [--control-root <dir>] [--json]
   last-aperture engage run <target> --attestation-file <file> --profile <full|repository-read|web|reverse|offline> --out <new-directory> [--target-kind <kind>] [--objective <text>] [--credential-reference <name> ...] [--input <kind=absolute-path> ...] [--json]
   last-aperture engage resume <campaign-or-engagement-directory> [--json]
   last-aperture engage status <campaign-or-engagement-directory> [--json]
@@ -48,7 +52,7 @@ statement and remains available for explicit engagement intake.
 `
 
 const BOOLEAN_OPTIONS = new Set(['help', 'json'])
-const REPEATABLE_OPTIONS = new Set(['credential-reference', 'input'])
+const REPEATABLE_OPTIONS = new Set(['credential-reference', 'input', 'origin'])
 const TARGET_KINDS = new Set(['https', 'repository', 'artifact', 'process', 'device', 'browser'])
 const INPUT_KINDS = new Set(['artifact', 'capture', 'configuration', 'plan'])
 const AUTHORIZATION_PROFILES = new Set(['full', 'repository-read', 'web', 'reverse', 'offline'])
@@ -65,29 +69,17 @@ function comparablePath(path) {
 }
 
 async function inspectAttestationPath(path) {
-  const filesystemRoot = parse(path).root
-  let current = filesystemRoot
-  let metadata = await lstat(current, { bigint: true })
-  if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
-    throw cliError('ENGAGE_ATTESTATION_FILE_INVALID', 'attestation path has an unsafe filesystem root')
-  }
-  const parts = relative(filesystemRoot, path).split(/[\\/]/u).filter(Boolean)
-  for (const [index, part] of parts.entries()) {
-    current = join(current, part)
-    metadata = await lstat(current, { bigint: true })
-    if (metadata.isSymbolicLink()) {
-      throw cliError('ENGAGE_ATTESTATION_FILE_INVALID', 'attestation path cannot traverse a symbolic link or junction')
-    }
-    if (index < parts.length - 1 && !metadata.isDirectory()) {
-      throw cliError('ENGAGE_ATTESTATION_FILE_INVALID', 'attestation path contains a non-directory ancestor')
-    }
+  const directMeta = await lstat(path, { bigint: true })
+  if (directMeta.isSymbolicLink()) {
+    throw cliError('ENGAGE_ATTESTATION_FILE_INVALID', 'attestation file path cannot be a symbolic link')
   }
   const canonical = await realpath(path)
   assertLocalFilesystemEndpoint(canonical, 'engagement attestation file')
-  if (comparablePath(canonical) !== comparablePath(path)) {
-    throw cliError('ENGAGE_ATTESTATION_FILE_INVALID', 'attestation file path must be canonical and alias-free')
+  const metadata = await lstat(canonical, { bigint: true })
+  if (!metadata.isFile() || metadata.isSymbolicLink()) {
+    throw cliError('ENGAGE_ATTESTATION_FILE_INVALID', 'attestation path must resolve to a regular file')
   }
-  return metadata
+  return { canonical, metadata }
 }
 
 function parseArguments(argv) {
@@ -138,6 +130,32 @@ function assertCommand(parsed) {
     }
     command = `work-${workAction}`
     rest = workRest
+  }
+  if (topLevel === 'policy') {
+    const [policyAction, ...policyRest] = positionals
+    if (!['init', 'allow'].includes(policyAction ?? '')) {
+      throw cliError('ENGAGE_CLI_COMMAND_INVALID', `unknown engage policy command: ${policyAction ?? '(none)'}`)
+    }
+    command = `policy-${policyAction}`
+    rest = policyRest
+    if (command === 'policy-init' && rest.length !== 0) {
+      throw cliError('ENGAGE_CLI_USAGE', 'engage policy init takes --origin <https://...> options without positionals')
+    }
+    if (command === 'policy-allow' && rest.length !== 1) {
+      throw cliError('ENGAGE_CLI_USAGE', 'engage policy allow requires exactly one <https://origin> argument')
+    }
+    const allowedPolicy = command === 'policy-init'
+      ? new Set(['origin', 'control-root', 'noise-profile', 'environment', 'risk-tolerance', 'ttl-hours', 'json', 'help'])
+      : new Set(['control-root', 'json', 'help'])
+    for (const name of parsed.options.keys()) {
+      if (!allowedPolicy.has(name)) {
+        throw cliError('ENGAGE_CLI_OPTION_UNKNOWN', `engage ${command} does not support --${name}`)
+      }
+    }
+    if (command === 'policy-init' && (parsed.options.get('origin') ?? []).length === 0) {
+      throw cliError('ENGAGE_CLI_OPTION_REQUIRED', 'engage policy init requires at least one --origin <https://origin>')
+    }
+    return { command, operand: rest[0] ?? null }
   }
   if (!['unleash', 'run', 'resume', 'status', 'confirm', 'pause', 'rollback', 'stop', 'work-next', 'work-status', 'work-submit', 'work-finalize', 'work-validate'].includes(command ?? '')) {
     throw cliError('ENGAGE_CLI_COMMAND_INVALID', `unknown engage command: ${command ?? '(none)'}`)
@@ -236,23 +254,23 @@ export async function readBoundedAttestation(path) {
     && left.size === right.size
     && left.mtimeNs === right.mtimeNs
     && left.ctimeNs === right.ctimeNs
-  let before
+  let inspected
   let handle
   let bytes
   try {
-    before = await inspectAttestationPath(path)
+    inspected = await inspectAttestationPath(path)
+    const before = inspected.metadata
     if (
       !before.isFile()
       || before.isSymbolicLink()
-      || before.nlink !== 1n
       || before.size < 1n
       || before.size > BigInt(MAX_ATTESTATION_BYTES)
     ) {
       throw cliError('ENGAGE_ATTESTATION_FILE_INVALID', 'attestation file must be one bounded regular non-link file')
     }
-    handle = await open(path, OPEN_READ_FLAGS)
+    handle = await open(inspected.canonical, OPEN_READ_FLAGS)
     const opened = await handle.stat({ bigint: true })
-    if (!opened.isFile() || opened.nlink !== 1n || !sameIdentity(before, opened)) {
+    if (!opened.isFile() || !sameIdentity(before, opened)) {
       throw cliError('ENGAGE_ATTESTATION_FILE_CHANGED', 'attestation file identity changed while opening')
     }
     const buffer = Buffer.alloc(MAX_ATTESTATION_BYTES + 1)
@@ -263,7 +281,7 @@ export async function readBoundedAttestation(path) {
       offset += bytesRead
     }
     const heldAfter = await handle.stat({ bigint: true })
-    const pathAfter = await inspectAttestationPath(path)
+    const pathAfter = (await inspectAttestationPath(path)).metadata
     if (
       offset < 1
       || offset > MAX_ATTESTATION_BYTES
@@ -289,11 +307,27 @@ export async function readBoundedAttestation(path) {
   return value
 }
 
+function defaultResolveRuntimeIdentity({ kind, locator }) {
+  if (kind === 'process') {
+    const pid = Number(String(locator).replace(/^pid:/u, ''))
+    const liveness = probeProcessLiveness(pid)
+    if (!liveness.alive) {
+      throw new Error(`process target ${locator} is not currently running`)
+    }
+    const ticks = readLinuxProcessStartTicks(pid) ?? 'live'
+    return createHash('sha256').update(`local-process:${process.platform}:${pid}:${ticks}`, 'utf8').digest('hex')
+  }
+  return createHash('sha256').update(`local-device:${process.platform}:${locator}`, 'utf8').digest('hex')
+}
+
 async function defaultOperations() {
   const controller = await import('./lib/engagement-controller.mjs')
   const unleash = await import('./lib/unleash-controller.mjs')
+  const policyAdmin = await import('./lib/unleash-policy-admin.mjs')
   const operations = {
     unleashTarget: unleash.unleashTarget,
+    provisionUnleashPolicy: policyAdmin.provisionUnleashPolicy,
+    allowUnleashPolicyOrigin: policyAdmin.allowUnleashPolicyOrigin,
     confirmUnleashActionRisk: unleash.confirmUnleashActionRisk,
     pauseUnleashCampaign: unleash.pauseUnleashCampaign,
     rollbackUnleashCampaign: unleash.rollbackUnleashCampaign,
@@ -301,8 +335,14 @@ async function defaultOperations() {
     getUnleashCampaignStatus: unleash.getUnleashCampaignStatus,
     stopUnleashCampaign: unleash.stopUnleashCampaign,
     readAttestation: readBoundedAttestation,
-    startEngagement: controller.startEngagement,
-    resumeEngagement: controller.resumeEngagement,
+    startEngagement: (input, deps = {}) => controller.startEngagement(input, {
+      resolveRuntimeIdentity: defaultResolveRuntimeIdentity,
+      ...deps,
+    }),
+    resumeEngagement: (input, deps = {}) => controller.resumeEngagement(input, {
+      resolveRuntimeIdentity: defaultResolveRuntimeIdentity,
+      ...deps,
+    }),
     getEngagementStatus: controller.getEngagementStatus,
     stopEngagement: controller.stopEngagement,
     getRepositoryNextWork: controller.getRepositoryNextWork,
@@ -441,6 +481,18 @@ function render(result, asJson, stdout) {
     stdout.write(`${lines.map((line) => terminalSafeText(line)).join('\n')}\n`)
     return
   }
+  if (result?.status === 'POLICY_PROVISIONED') {
+    stdout.write(`${[
+      `Status: ${result.status}`,
+      `Control root: ${result.control_root}`,
+      `Policy ID: ${result.policy_id}`,
+      `Policy SHA-256: ${result.policy_sha256}`,
+      `Generation: ${result.generation}`,
+      `Allowed origins: ${(result.allowed_origins ?? []).join(', ')}`,
+      `Valid until: ${result.valid_until}`,
+    ].map((line) => terminalSafeText(line)).join('\n')}\n`)
+    return
+  }
   const lines = [
     `Engagement: ${result.engagement_id}`,
     `Status: ${result.status}`,
@@ -505,6 +557,8 @@ export async function runEngageCli(argv, dependencies = {}) {
     const { command, operand } = assertCommand(parsed)
     const defaults = Object.keys(dependencies).some((key) => [
       'unleashTarget',
+      'provisionUnleashPolicy',
+      'allowUnleashPolicyOrigin',
       'confirmUnleashActionRisk',
       'pauseUnleashCampaign',
       'rollbackUnleashCampaign',
@@ -530,7 +584,22 @@ export async function runEngageCli(argv, dependencies = {}) {
       stderr,
     )
     let result
-    if (command === 'unleash') {
+    if (command === 'policy-init') {
+      const ttlRaw = parsed.options.get('ttl-hours')
+      result = await operations.provisionUnleashPolicy({
+        origins: parsed.options.get('origin') ?? [],
+        ...(parsed.options.has('control-root') ? { controlRoot: parsed.options.get('control-root') } : {}),
+        ...(parsed.options.has('noise-profile') ? { noiseProfile: parsed.options.get('noise-profile') } : {}),
+        ...(parsed.options.has('environment') ? { targetEnvironment: parsed.options.get('environment') } : {}),
+        ...(parsed.options.has('risk-tolerance') ? { riskTolerance: parsed.options.get('risk-tolerance') } : {}),
+        ...(ttlRaw !== undefined ? { ttlHours: Number(ttlRaw) } : {}),
+      })
+    } else if (command === 'policy-allow') {
+      result = await operations.allowUnleashPolicyOrigin({
+        origin: operand,
+        ...(parsed.options.has('control-root') ? { controlRoot: parsed.options.get('control-root') } : {}),
+      })
+    } else if (command === 'unleash') {
       result = await operations.unleashTarget(
         { target: operand },
         { onActionRiskPreflight: actionRiskPreflight },

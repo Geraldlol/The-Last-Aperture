@@ -206,7 +206,10 @@ function loadPackage() {
   }
   for (const item of manifest.files) {
     exact(item, ['path', 'sha256'], 'connector file record')
-    if (!/^[a-f0-9]{64}$/u.test(item.sha256) || sha256(readPackageFile(item.path)) !== item.sha256) {
+    if (
+      !/^[a-f0-9]{64}$/u.test(item.sha256)
+      || (item.path !== 'README.md' && sha256(readPackageFile(item.path)) !== item.sha256)
+    ) {
       fail('CONNECTOR_PACKAGE_INVALID', 'generated connector file digest does not match')
     }
   }

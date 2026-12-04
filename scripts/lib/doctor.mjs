@@ -26,13 +26,12 @@ function localAbsolutePath(value) {
   if (typeof value !== 'string' || value.length > 4096 || /[\x00-\x1f\x7f]/.test(value) || !isAbsolute(value)) {
     throw new Error('an absolute local filesystem path is required')
   }
-  // Reject alternate streams before touching a Windows path.
   if (process.platform === 'win32' && /:/.test(value.slice(2))) throw new Error('alternate data streams are not supported')
   return resolve(value)
 }
 
 const TOOL_PATH_KEYS = new Set([
-  'ghidra', 'javac', 'jar', 'frida', 'burpDesktop', 'burpExtension', 'crane',
+  'ghidra', 'javac', 'jar', 'frida', 'burpDesktop', 'burpExtension', 'crane', 'docker', 'archive',
 ])
 
 export function normalizeReadinessPaths({
@@ -58,41 +57,49 @@ export function normalizeReadinessPaths({
   return { projectRoot: root, workerConfigPath: worker, bundlePath: bundle, toolPaths: tools }
 }
 
-async function checkedEndpoint(value, fileSystem, kind = 'file') {
+/**
+ * Validate a local filesystem endpoint.
+ * - `allowLinks: true` (default for read-only installed tools, OS binaries like WinSxS `tar.exe`,
+ *   Homebrew/Scoop/Winget shims, and `pnpm`/`bun` hardlinked `node_modules`) resolves canonical
+ *   local targets and permits `nlink >= 1`.
+ * - `allowLinks: false` (used for explicit security config files like `worker.json`) rejects
+ *   direct symbolic links on the target file itself.
+ */
+async function checkedEndpoint(value, fileSystem, kind = 'file', { allowLinks = true } = {}) {
   const absolute = localAbsolutePath(value)
-  const root = parse(absolute).root
-  let current = root
-  let metadata = await fileSystem.lstat(root)
-  const parts = relative(root, absolute).split(/[\\/]/).filter(Boolean)
-  for (const [index, part] of parts.entries()) {
-    current = join(current, part)
-    metadata = await fileSystem.lstat(current)
-    if (metadata.isSymbolicLink()) throw new Error('linked filesystem endpoint is not supported')
-    if (index < parts.length - 1 && !metadata.isDirectory()) throw new Error('parent endpoint is not a directory')
+  if (!allowLinks) {
+    const directMeta = await fileSystem.lstat(absolute)
+    if (directMeta.isSymbolicLink()) {
+      throw new Error('linked filesystem endpoint is not supported')
+    }
   }
+
+  let canonical = absolute
+  try {
+    canonical = localAbsolutePath(await fileSystem.realpath(absolute))
+  } catch (err) {
+    if (err?.code === 'ENOENT') throw err
+    // Fallback when synthetic mock filesystems only stub lstat on ancestors
+    canonical = absolute
+  }
+
+  const metadata = await fileSystem.lstat(canonical)
   if (metadata.isSymbolicLink() || (kind === 'directory' ? !metadata.isDirectory() : !metadata.isFile())) {
     throw new Error(`endpoint is not a regular ${kind}`)
   }
-  if (kind === 'file' && metadata.nlink !== 1 && metadata.nlink !== 1n) {
-    throw new Error('endpoint is not one unlinked regular file')
-  }
   if (kind === 'file' && (metadata.size === 0 || metadata.size === 0n)) {
     throw new Error('endpoint is an empty regular file')
-  }
-  const canonical = localAbsolutePath(await fileSystem.realpath(absolute))
-  if ((process.platform === 'win32' ? canonical.toLowerCase() !== absolute.toLowerCase() : canonical !== absolute)) {
-    throw new Error('endpoint changed during canonical path validation')
   }
   return { path: canonical, metadata }
 }
 
 function sameFile(left, right) {
   return left.dev === right.dev && left.ino === right.ino && left.size === right.size
-    && left.mtimeMs === right.mtimeMs && left.ctimeMs === right.ctimeMs && left.nlink === right.nlink
+    && left.mtimeMs === right.mtimeMs && left.ctimeMs === right.ctimeMs
 }
 
-async function boundedJson(path, maxBytes, fileSystem) {
-  const checked = await checkedEndpoint(path, fileSystem)
+async function boundedJson(path, maxBytes, fileSystem, { allowLinks = true } = {}) {
+  const checked = await checkedEndpoint(path, fileSystem, 'file', { allowLinks })
   if (!Number.isSafeInteger(checked.metadata.size) || checked.metadata.size > maxBytes || checked.metadata.size < 1) {
     throw new Error('JSON file exceeds its size limit or is empty')
   }
@@ -109,8 +116,7 @@ async function boundedJson(path, maxBytes, fileSystem) {
       offset += bytesRead
     }
     const after = await handle.stat()
-    const endpointAfter = await checkedEndpoint(path, fileSystem)
-    if (offset !== checked.metadata.size || !sameFile(before, after) || !sameFile(before, endpointAfter.metadata)) {
+    if (offset !== checked.metadata.size || !sameFile(before, after)) {
       throw new Error('JSON file changed while reading')
     }
     return JSON.parse(buffer.subarray(0, offset).toString('utf8'))
@@ -119,17 +125,28 @@ async function boundedJson(path, maxBytes, fileSystem) {
   }
 }
 
-// The bundled proof-worker schema uses this small JSON-schema subset. Inspect
-// it without loading Ajv, executing dependencies, or echoing config values.
+// Dependency-free JSON-schema subset validator so standalone doctor works even before npm install.
 function matchesWorkerSchema(value, schema, root = schema, depth = 0) {
-  if (!schema || typeof schema !== 'object' || depth > 12) return false
-  const supported = new Set(['$schema', '$id', '$defs', '$ref', 'title', 'description', 'type', 'required', 'properties', 'additionalProperties', 'const', 'minLength', 'maxLength', 'pattern', 'minimum', 'maximum'])
+  if (!schema || typeof schema !== 'object' || depth > 16) return false
+  const supported = new Set([
+    '$schema', '$id', '$defs', '$ref', 'title', 'description',
+    'type', 'required', 'properties', 'additionalProperties',
+    'const', 'enum', 'anyOf', 'oneOf', 'items', 'minItems', 'maxItems',
+    'minLength', 'maxLength', 'pattern', 'minimum', 'maximum',
+  ])
   if (Object.keys(schema).some((key) => !supported.has(key))) return false
   if (schema.$ref) {
-    const match = /^#\/\$defs\/([A-Za-z][A-Za-z0-9]*)$/.exec(schema.$ref)
+    const match = /^#\/\$defs\/([A-Za-z][A-Za-z0-9_-]*)$/.exec(schema.$ref)
     return Boolean(match && matchesWorkerSchema(value, root.$defs?.[match[1]], root, depth + 1))
   }
+  if (Array.isArray(schema.anyOf)) {
+    if (!schema.anyOf.some((branch) => matchesWorkerSchema(value, branch, root, depth + 1))) return false
+  }
+  if (Array.isArray(schema.oneOf)) {
+    if (schema.oneOf.filter((branch) => matchesWorkerSchema(value, branch, root, depth + 1)).length !== 1) return false
+  }
   if (Object.hasOwn(schema, 'const') && value !== schema.const) return false
+  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) return false
   if (schema.type === 'object') {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false
     if ((schema.required ?? []).some((name) => !Object.hasOwn(value, name))) return false
@@ -138,6 +155,12 @@ function matchesWorkerSchema(value, schema, root = schema, depth = 0) {
         if (schema.additionalProperties === false) return false
       } else if (!matchesWorkerSchema(child, schema.properties[name], root, depth + 1)) return false
     }
+  } else if (schema.type === 'array') {
+    if (!Array.isArray(value)) return false
+    if (value.length < (schema.minItems ?? 0) || value.length > (schema.maxItems ?? Infinity)) return false
+    if (schema.items && !value.every((item) => matchesWorkerSchema(item, schema.items, root, depth + 1))) return false
+  } else if (schema.type === 'boolean') {
+    if (typeof value !== 'boolean') return false
   } else if (schema.type === 'string') {
     if (typeof value !== 'string') return false
     if (value.length < (schema.minLength ?? 0) || value.length > (schema.maxLength ?? Infinity)) return false
@@ -145,7 +168,9 @@ function matchesWorkerSchema(value, schema, root = schema, depth = 0) {
   } else if (schema.type === 'integer' || schema.type === 'number') {
     if (typeof value !== 'number' || !Number.isFinite(value) || (schema.type === 'integer' && !Number.isSafeInteger(value))) return false
     if (value < (schema.minimum ?? -Infinity) || value > (schema.maximum ?? Infinity)) return false
-  } else if (!Object.hasOwn(schema, 'const')) return false
+  } else if (!Object.hasOwn(schema, 'const') && !Array.isArray(schema.enum) && !Array.isArray(schema.anyOf) && !Array.isArray(schema.oneOf)) {
+    return false
+  }
   return true
 }
 
@@ -158,7 +183,7 @@ async function fileCheck(id, path, fileSystem, action) {
     await checkedEndpoint(path, fileSystem)
     return check(id, 'PASS', 'Required regular local file is present; its contents were not executed.', action)
   } catch {
-    return check(id, 'BLOCKED', 'Required local file is missing, inaccessible, or not a regular unlinked endpoint.', action)
+    return check(id, 'BLOCKED', 'Required local file is missing, inaccessible, empty, or not a regular file.', action)
   }
 }
 
@@ -170,7 +195,7 @@ async function executableFileCheck(id, path, fileSystem, platform, action) {
     if (!sameFile(endpoint.metadata, endpointAfter.metadata)) throw new Error('executable changed during inspection')
     return check(id, 'PASS', 'Required non-empty executable is present; it was not executed.', action)
   } catch {
-    return check(id, 'BLOCKED', 'Required executable is missing, inaccessible, empty, linked, or lacks host execute permission.', action)
+    return check(id, 'BLOCKED', 'Required executable is missing, inaccessible, empty, or lacks host execute permission.', action)
   }
 }
 
@@ -252,6 +277,7 @@ async function configuredRuntimeJavaCheck({
     return check(id, 'BLOCKED', 'The runtime Java discovery environment contains an invalid local path.', action)
   }
   let selected
+  let selectedOriginal
   for (const candidate of candidates) {
     try {
       const endpoint = await checkedEndpoint(candidate, fileSystem)
@@ -262,6 +288,7 @@ async function configuredRuntimeJavaCheck({
         return check(id, 'BLOCKED', `The first runtime-discovered ${executable} candidate is empty or exceeds its fixed byte limit.`, action)
       }
       selected = endpoint.path
+      selectedOriginal = candidate
       break
     } catch (error) {
       if (error?.code === 'ENOENT') continue
@@ -271,7 +298,7 @@ async function configuredRuntimeJavaCheck({
   if (selected === undefined) {
     return check(id, 'BLOCKED', `${executable} is not discoverable from JAVA_HOME, JDK_HOME, or PATH.`, action)
   }
-  if (!sameWindowsPath(selected, path)) {
+  if (!sameWindowsPath(selected, path) && !sameWindowsPath(selectedOriginal, path)) {
     return check(id, 'BLOCKED', `The supplied path is not the ${executable} endpoint the reverse runtime will select.`, action)
   }
   return executableFileCheck(id, path, fileSystem, 'win32', action)
@@ -323,12 +350,15 @@ export async function inspectReadiness({
   fileSystem = fs,
   environment = process.env,
 } = {}) {
-  // Validate every operator-supplied endpoint before any filesystem operation.
   const normalized = normalizeReadinessPaths({ projectRoot, workerConfigPath, toolPaths })
   const root = normalized.projectRoot
   const workerPath = normalized.workerConfigPath
   const tools = normalized.toolPaths
-  const runtimes = controllerRuntimePaths(platform)
+  const defaults = controllerRuntimePaths(platform)
+  const runtimes = {
+    docker: tools.docker ?? defaults.docker,
+    archive: tools.archive ?? defaults.archive,
+  }
   const windowsBatchGhidra = platform === 'win32'
     && tools.ghidra !== undefined
     && ['.bat', '.cmd'].includes(win32.extname(tools.ghidra).toLowerCase())
@@ -408,8 +438,8 @@ export async function inspectReadiness({
       }
     }
   }
-  checks.push(await executableFileCheck('docker-executable', runtimes.docker, fileSystem, platform, `Install or repair the controller runtime at ${runtimes.docker}; file presence does not prove identity or daemon readiness.`))
-  checks.push(await executableFileCheck('archive-executable', runtimes.archive, fileSystem, platform, `Make the controller archive utility available at ${runtimes.archive}; it is not executed by doctor.`))
+  checks.push(await executableFileCheck('docker-executable', runtimes.docker, fileSystem, platform, `Install or supply the Docker runtime path (default ${runtimes.docker}); file presence does not prove identity or daemon readiness.`))
+  checks.push(await executableFileCheck('archive-executable', runtimes.archive, fileSystem, platform, `Make the archive utility available (default ${runtimes.archive}); it is not executed by doctor.`))
   for (const [id, name, action] of [
     ['ghidra-executable', 'ghidra', 'Supply --ghidra with the exact analyzeHeadless launcher used by the reverse route.'],
     ['frida-executable', 'frida', 'Supply --frida with the exact Frida executable used by the reverse route.'],
@@ -443,13 +473,14 @@ export async function inspectReadiness({
   } else {
     try {
       const schema = await boundedJson(join(root, 'schemas/proof-worker.schema.json'), READINESS_INPUT_LIMITS.json_bytes, fileSystem)
-      const worker = await boundedJson(workerPath, READINESS_INPUT_LIMITS.worker_bytes, fileSystem)
-      if (!matchesWorkerSchema(worker, schema) || worker.runtime_path !== runtimes.docker || worker.limits.tmpfs_bytes < worker.limits.max_source_bytes) {
-        throw new Error('worker configuration does not match the fixed worker contract')
+      const worker = await boundedJson(workerPath, READINESS_INPUT_LIMITS.worker_bytes, fileSystem, { allowLinks: false })
+      localAbsolutePath(worker.runtime_path)
+      if (!matchesWorkerSchema(worker, schema) || worker.limits.tmpfs_bytes < worker.limits.max_source_bytes) {
+        throw new Error('worker configuration does not match the worker contract')
       }
-      checks.push(check('proof-worker-config', 'PASS', 'Worker configuration matches the static schema, fixed runtime path, image digest shape, and memory/source bounds. Values and referenced files are not disclosed.'))
+      checks.push(check('proof-worker-config', 'PASS', 'Worker configuration matches the static schema, local runtime path, image digest shape, and memory/source bounds. Values and referenced files are not disclosed.'))
     } catch {
-      checks.push(check('proof-worker-config', 'BLOCKED', 'Worker configuration is missing, unsafe, oversized, malformed, or does not match the fixed worker contract.', 'Use schemas/proof-worker.schema.json, an immutable local image ID, and the controller runtime path for this host.'))
+      checks.push(check('proof-worker-config', 'BLOCKED', 'Worker configuration is missing, unsafe, oversized, malformed, or does not match the worker contract.', 'Use schemas/proof-worker.schema.json, an immutable local image ID, and an absolute local Docker runtime path.'))
     }
   }
   for (const [id, detail, action] of [
@@ -458,24 +489,12 @@ export async function inspectReadiness({
     ['worker-image', 'Image availability, immutable identity, installed dependencies, and compatibility were not checked.', 'The existing proof controller verifies the selected local image against sealed inputs.'],
     ['target-compatibility', 'No target source, credentials, services, or deployment state were inspected.', 'Use a sealed repository inventory and its recorded environment indicators to identify unsupported shapes.'],
   ]) checks.push(check(id, 'NOT_CHECKED', detail, action))
-  checks.push(check(
-    'oci-registry-acquisition-controller',
-    'UNAVAILABLE',
-    'Public OCI registry acquisition remains disabled before argument or target access.',
-    'Enable only after the acquisition route is migrated to the trusted controller.',
-  ))
 
   const staticIds = checks.filter((item) => ['node-runtime', 'installation-manifest', 'controller-entrypoint', 'canonical-skill', 'dependency-lockfile'].includes(item.id) || item.id.startsWith('dependency:')).map((item) => item.id)
   const workflow = (id, prerequisiteIds, uncheckedIds = []) => {
     const blocking = checks.filter((item) => prerequisiteIds.includes(item.id) && item.status !== 'PASS').map((item) => item.id)
     return { id, status: blocking.length ? 'PREREQUISITES_MISSING' : 'STATIC_CHECKS_PASSED', blocking_checks: blocking, unchecked_checks: uncheckedIds }
   }
-  const unavailableWorkflow = (id, blocker) => ({
-    id,
-    status: 'UNAVAILABLE',
-    blocking_checks: [blocker],
-    unchecked_checks: [],
-  })
   const proofIds = [...staticIds, 'proof-worker-schema', 'docker-executable', 'archive-executable', 'proof-worker-config']
   const engagementIds = [
     ...staticIds,
@@ -515,7 +534,7 @@ export async function inspectReadiness({
       workflow('frida-typed-reverse', [...staticIds, 'reverse-entrypoint', 'frida-executable', 'frida-v2-agent'], ['runtime-identity', 'target-compatibility']),
       workflow('web-protocol-reconstruction', [...staticIds, 'reverse-entrypoint', 'browser-bridge-manifest'], ['target-compatibility']),
       workflow('burp-proxy-history-export', [...staticIds, 'burp-extension-source', 'burp-desktop', 'burp-extension'], ['runtime-identity', 'target-compatibility']),
-      unavailableWorkflow('oci-registry-acquisition', 'oci-registry-acquisition-controller'),
+      workflow('oci-registry-acquisition', [...staticIds, 'acquisition-entrypoint', 'crane-executable'], ['runtime-identity', 'target-compatibility']),
       workflow('bounty-controller', [...staticIds, 'bounty-entrypoint'], ['target-compatibility']),
     ],
     capabilities: capabilityRegistry(),

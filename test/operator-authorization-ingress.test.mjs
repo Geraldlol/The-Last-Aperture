@@ -44,6 +44,11 @@ import {
   runHttpReconAction,
 } from '../scripts/lib/http-recon-controller.mjs'
 import { planHttpAuthedAttestedScope } from '../scripts/lib/http-authed-planner.mjs'
+import {
+  MAX_INGRESS_AGE_MS,
+  verifyBoundOperatorAuthorization,
+  verifyPrePlanHttpsOperatorAuthorization,
+} from '../scripts/lib/operator-authorization.mjs'
 import { stableJson } from '../scripts/lib/run-engine.mjs'
 
 const NOW = '2026-09-03T10:00:00.000Z'
@@ -81,7 +86,7 @@ function currentScope({
     allowed_action_categories: ['fuzz.property'],
     allowed_strategy_families: ['structured-fuzz'],
     validity: {
-      not_before: '2026-09-03T09:00:00.000Z',
+      not_before: '2026-09-01T09:00:00.000Z',
       not_after: '2026-09-03T11:00:00.000Z',
     },
   }
@@ -346,7 +351,7 @@ test('operator authorization evidence must be affirmative, current, canonical, a
     {
       name: 'stale-time',
       code: 'ADVERSARIAL_OPERATOR_AUTHORIZATION_TIME_STALE',
-      overrides: { declared_at: '2026-09-03T09:54:59.999Z' },
+      overrides: { declared_at: '2026-09-02T09:59:59.999Z' },
     },
     {
       name: 'future-time',
@@ -388,6 +393,53 @@ test('operator authorization evidence must be affirmative, current, canonical, a
       assertNoNonceStore(fixture)
     })
   }
+
+  assert.equal(MAX_INGRESS_AGE_MS, 24 * 60 * 60 * 1000)
+  const freshWithin24h = provisionEnrollment()
+  const oneHourOldResult = await executeEnrolledAdversarialCampaign({
+    trustedControllerRoot: freshWithin24h.controllerRoot,
+    enrollmentId: freshWithin24h.enrollmentId,
+    plan: freshWithin24h.plan,
+    operatorAuthorization: operatorAuthorization(freshWithin24h.plan, {
+      declared_at: '2026-09-03T09:00:00.000Z',
+    }),
+    now: NOW,
+    clock: () => Date.parse(NOW),
+  })
+  assert.equal(oneHourOldResult.operator_authorization_receipt.status, 'OPERATOR_ASSERTED_AUTHORIZED')
+
+  assert.throws(
+    () => verifyBoundOperatorAuthorization({
+      value: operatorAuthorization(freshWithin24h.plan, {
+        declared_at: '2026-09-03T09:54:59.999Z',
+      }),
+      planSha256: digestAdversarialPlan(freshWithin24h.plan),
+      scopeRevisionSha256: freshWithin24h.plan.scope_revision_sha256,
+      target: freshWithin24h.plan.target,
+      now: NOW,
+      maxAgeMs: 5 * 60 * 1000,
+      fail: (code, message) => {
+        throw new AdversarialCliControllerError(`ADVERSARIAL_OPERATOR_AUTHORIZATION_${code}`, message)
+      },
+    }),
+    (error) => error.code === 'ADVERSARIAL_OPERATOR_AUTHORIZATION_TIME_STALE',
+  )
+  assert.throws(
+    () => verifyPrePlanHttpsOperatorAuthorization({
+      value: reconOperatorAuthorization('https://target.example/exact', {
+        declared_at: '2026-08-04T11:54:59.999Z',
+      }),
+      targetUrl: 'https://target.example/exact',
+      now: '2026-08-04T12:00:00.000Z',
+      maxAgeMs: 5 * 60 * 1000,
+      fail: (code, message) => {
+        const err = new Error(message)
+        err.code = `HTTP_RECON_OPERATOR_AUTHORIZATION_${code}`
+        throw err
+      },
+    }),
+    (error) => error.code === 'HTTP_RECON_OPERATOR_AUTHORIZATION_TIME_STALE',
+  )
 })
 
 test('controller snapshots the exact plan before authorization and dispatch', async () => {
@@ -471,47 +523,52 @@ test('operator declaration plan, scope, and target drift fail before controller 
   }
 })
 
-test('verified operator declaration is accepted as authority before unavailable live or L3 routes fail closed', async (t) => {
-  for (const options of [
-    {
+test('verified operator declaration fails closed on unenrolled live route and executes L3 through controller ledger', async (t) => {
+  await t.test('live-L2_SUPERVISED-unenrolled-adapter', async () => {
+    const fixture = provisionEnrollment({
       targetKind: 'live',
       autonomyProfile: 'L2_SUPERVISED',
-      code: 'ADVERSARIAL_LIVE_ADAPTER_UNAVAILABLE',
-      technicalGap: /no trusted transport\/provider adapter is enrolled/i,
-      noRepeat: /reauthorization cannot activate a missing route/i,
-    },
-    {
+    })
+    await assert.rejects(
+      executeEnrolledAdversarialCampaign({
+        trustedControllerRoot: fixture.controllerRoot,
+        enrollmentId: fixture.enrollmentId,
+        plan: fixture.plan,
+        operatorAuthorization: operatorAuthorization(fixture.plan),
+        now: NOW,
+        clock: () => Date.parse(NOW),
+      }),
+      (error) => {
+        assert.ok(error instanceof AdversarialCliControllerError)
+        assert.equal(error.code, 'ADVERSARIAL_LIVE_ADAPTER_UNAVAILABLE')
+        assert.match(error.message, /verified operator statement was accepted as the authority fact/i)
+        assert.match(error.message, /technically unavailable/i)
+        assert.match(error.message, /no trusted transport\/provider adapter is enrolled/i)
+        assert.match(error.message, /reauthorization cannot activate a missing route/i)
+        return true
+      },
+    )
+    assertNoNonceStore(fixture)
+  })
+
+  await t.test('repository-L3_MAXIMUM_AUTHORIZED-executes', async () => {
+    const fixture = provisionEnrollment({
       targetKind: 'repository',
       autonomyProfile: 'L3_MAXIMUM_AUTHORIZED',
-      code: 'ADVERSARIAL_L3_CLI_CONTROL_PLANE_UNAVAILABLE',
-      technicalGap: /controller-owned live preflight.*trusted append-only campaign ledger.*durable checkpoint services/i,
-      noRepeat: /reauthorization cannot activate missing controller services/i,
-    },
-  ]) {
-    await t.test(`${options.targetKind}-${options.autonomyProfile}`, async () => {
-      const fixture = provisionEnrollment(options)
-      await assert.rejects(
-        executeEnrolledAdversarialCampaign({
-          trustedControllerRoot: fixture.controllerRoot,
-          enrollmentId: fixture.enrollmentId,
-          plan: fixture.plan,
-          operatorAuthorization: operatorAuthorization(fixture.plan),
-          now: NOW,
-          clock: () => Date.parse(NOW),
-        }),
-        (error) => {
-          assert.ok(error instanceof AdversarialCliControllerError)
-          assert.equal(error.code, options.code)
-          assert.match(error.message, /verified operator statement was accepted as the authority fact/i)
-          assert.match(error.message, /technically unavailable/i)
-          assert.match(error.message, options.technicalGap)
-          assert.match(error.message, options.noRepeat)
-          return true
-        },
-      )
-      assertNoNonceStore(fixture)
     })
-  }
+    const result = await executeEnrolledAdversarialCampaign({
+      trustedControllerRoot: fixture.controllerRoot,
+      enrollmentId: fixture.enrollmentId,
+      plan: fixture.plan,
+      operatorAuthorization: operatorAuthorization(fixture.plan),
+      now: NOW,
+      clock: () => Date.parse(NOW),
+    })
+    assert.equal(result.status, 'LIMIT_EXHAUSTED')
+    assert.equal(result.dispatched_actions, 1)
+    assert.equal(result.operator_authorization_receipt.status, 'OPERATOR_ASSERTED_AUTHORIZED')
+    assertNoNonceStore(fixture)
+  })
 })
 
 function reconOperatorAuthorization(targetUrl, overrides = {}) {
@@ -729,7 +786,7 @@ test('live recon rejects noncanonical authorization evidence before planning', a
     },
     {
       code: 'HTTP_RECON_OPERATOR_AUTHORIZATION_TIME_STALE',
-      overrides: { declared_at: '2026-08-04T11:54:59.999Z' },
+      overrides: { declared_at: '2026-08-03T11:59:59.999Z' },
     },
     {
       code: 'HTTP_RECON_OPERATOR_AUTHORIZATION_TIME_FUTURE',

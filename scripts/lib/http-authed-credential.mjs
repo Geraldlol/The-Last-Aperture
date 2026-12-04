@@ -1,4 +1,10 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
+import { constants as fsConstants } from 'node:fs'
+import { open } from 'node:fs/promises'
+import { isAbsolute } from 'node:path'
+
+const OPEN_READ_ONLY_NO_FOLLOW = fsConstants.O_RDONLY
+  | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0)
 
 export const MAX_HTTP_AUTHED_CREDENTIAL_BYTES = 64 * 1024
 export const HTTP_AUTHED_STDIN_CREDENTIAL_REF = 'stdin:PIPE'
@@ -100,12 +106,19 @@ export async function resolveHttpAuthedCredential({
   transientCredential,
   credentialInput,
   readStdin = readHttpAuthedCredentialFromStdin,
+  refreshCredential,
+  allowBindingRotation = false,
   signal,
 }) {
   const reference = credential?.ref ?? ''
   const envMatch = /^env:([A-Za-z_][A-Za-z0-9_]*)$/.exec(reference)
+  const fileMatch = /^file:([^\u0000-\u001f\u007f]{1,247})$/.exec(reference)
   let source
   let ownedSource
+  if (typeof refreshCredential === 'function') {
+    ownedSource = copyBytes(await refreshCredential())
+    source = ownedSource
+  } else {
   if (transientCredential !== undefined && credentialInput !== undefined) {
     throw credentialError(
       'HTTP_AUTHED_CREDENTIAL_SOURCE_AMBIGUOUS',
@@ -133,6 +146,40 @@ export async function resolveHttpAuthedCredential({
         'the referenced environment credential is unavailable',
       )
     }
+  } else if (fileMatch) {
+    if (transientCredential !== undefined || credentialInput !== undefined) {
+      throw credentialError(
+        'HTTP_AUTHED_CREDENTIAL_SOURCE_MISMATCH',
+        'the supplied credential source does not match the sealed credential reference',
+      )
+    }
+    const filePath = fileMatch[1]
+    if (!isAbsolute(filePath)) {
+      throw credentialError(
+        'HTTP_AUTHED_CREDENTIAL_UNAVAILABLE',
+        'file credential reference must be an absolute path',
+      )
+    }
+    let handle
+    try {
+      handle = await open(filePath, OPEN_READ_ONLY_NO_FOLLOW)
+      const raw = await handle.readFile()
+      let end = raw.length
+      if (end > 0 && raw[end - 1] === 0x0a) {
+        end -= 1
+        if (end > 0 && raw[end - 1] === 0x0d) end -= 1
+      }
+      ownedSource = Buffer.from(raw.subarray(0, end))
+      raw.fill(0)
+      source = ownedSource
+    } catch {
+      throw credentialError(
+        'HTTP_AUTHED_CREDENTIAL_UNAVAILABLE',
+        'the referenced file credential is unavailable',
+      )
+    } finally {
+      await handle?.close().catch(() => {})
+    }
   } else if (reference === HTTP_AUTHED_STDIN_CREDENTIAL_REF) {
     if (transientCredential === undefined && credentialInput === undefined) {
       throw credentialError(
@@ -158,12 +205,18 @@ export async function resolveHttpAuthedCredential({
       'no runtime resolver is available for the sealed credential reference',
     )
   }
+  }
 
   const bytes = copyBytes(source)
   try {
     assertOpaqueHeaderValue(bytes)
     assertCredentialKindValue(bytes, credential?.kind)
-    assertBinding(bytes, credential?.binding_sha256)
+    const shouldSkipBinding = allowBindingRotation === true
+      || credential?.allow_rotation === true
+      || Boolean(refreshCredential)
+    if (!shouldSkipBinding) {
+      assertBinding(bytes, credential?.binding_sha256)
+    }
     return bytes
   } catch (error) {
     bytes.fill(0)

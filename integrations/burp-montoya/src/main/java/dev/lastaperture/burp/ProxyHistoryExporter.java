@@ -339,7 +339,12 @@ final class ProxyHistoryExporter {
     }
 
     private static String sanitizedUrl(String origin, String pathTemplate, List<String> queryNames) {
-        String path = pathTemplate.replace("{value}", "0");
+        String path = pathTemplate
+                .replace("{integer}", "0")
+                .replace("{uuid}", "00000000-0000-4000-8000-000000000000")
+                .replace("{hex}", "deadbeefdeadbeef")
+                .replace("{segment}", "redacted-segment")
+                .replace("{value}", "redacted-segment");
         if (queryNames.isEmpty()) return origin + path;
         String query = queryNames.stream()
                 .map(name -> URLEncoder.encode(name, StandardCharsets.UTF_8) + "=")

@@ -125,15 +125,21 @@ const MAX_SENSITIVE_VERSION_DIGITS = 8
 function sensitiveSuffix(candidate) {
   const version = /v?([0-9]+)$/u.exec(candidate)
   if (version?.[1].length > MAX_SENSITIVE_VERSION_DIGITS) return true
-  const stem = version === null ? candidate : candidate.slice(0, -version[0].length)
-  if (stem.endsWith('code')) {
-    const context = stem.slice(0, -'code'.length)
-    for (const marker of SENSITIVE_CODE_CONTEXTS) {
-      if (context.endsWith(marker)) return true
+  const rawStem = version === null ? candidate : candidate.slice(0, -version[0].length)
+  const stems = rawStem.length > 3 && rawStem.endsWith('s')
+    ? [rawStem, rawStem.slice(0, -1)]
+    : [rawStem]
+  for (const stem of stems) {
+    if (SENSITIVE_FIELD_NAMES.has(stem)) return true
+    if (stem.endsWith('code')) {
+      const context = stem.slice(0, -'code'.length)
+      for (const marker of SENSITIVE_CODE_CONTEXTS) {
+        if (context.endsWith(marker)) return true
+      }
     }
-  }
-  for (const field of SENSITIVE_SUFFIX_FIELDS) {
-    if (stem.endsWith(field)) return true
+    for (const field of SENSITIVE_SUFFIX_FIELDS) {
+      if (stem.endsWith(field)) return true
+    }
   }
   return false
 }
@@ -190,7 +196,7 @@ function redactUrl(rawUrl) {
   return { url: parsed.href, redacted: redacted.sort() }
 }
 
-function redactJsonValue(value, redacted, path = '', depth = 0) {
+function redactJsonValue(value, redacted, path = '', depth = 0, keyedAncestor = false) {
   if (depth > 32) {
     redacted.add(path || '<deep-body>')
     return REDACTED_VALUE
@@ -199,10 +205,13 @@ function redactJsonValue(value, redacted, path = '', depth = 0) {
     return value.map((child, index) => {
       const childPath = `${path}[${index}]`
       if (child !== null && typeof child !== 'object') {
-        redacted.add(childPath)
-        return REDACTED_VALUE
+        if (!keyedAncestor) {
+          redacted.add(childPath)
+          return REDACTED_VALUE
+        }
+        return child
       }
-      return redactJsonValue(child, redacted, childPath, depth + 1)
+      return redactJsonValue(child, redacted, childPath, depth + 1, keyedAncestor)
     })
   }
   if (value === null || typeof value !== 'object') return value
@@ -213,7 +222,7 @@ function redactJsonValue(value, redacted, path = '', depth = 0) {
       redacted.add(childPath)
       result[name] = REDACTED_VALUE
     } else {
-      result[name] = redactJsonValue(child, redacted, childPath, depth + 1)
+      result[name] = redactJsonValue(child, redacted, childPath, depth + 1, true)
     }
   }
   return result

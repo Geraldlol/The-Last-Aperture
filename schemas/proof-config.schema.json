@@ -250,7 +250,17 @@
       "required": ["program", "args"],
       "properties": {
         "program": {
-          "enum": ["node", "npm"]
+          "enum": [
+            "node",
+            "npm",
+            "npx",
+            "python3",
+            "pytest",
+            "go",
+            "java",
+            "cargo",
+            "dotnet"
+          ]
         },
         "args": {
           "type": "array",

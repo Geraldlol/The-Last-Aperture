@@ -4,7 +4,10 @@ const EVIDENCE_LOCATION = /^([a-z0-9][a-z0-9-]{0,63}):(?!\d+$)(.+)$/
 const LAYER_LOCATOR = /^layer\/(\d{2,})\/(.+)$/
 const HISTORY_LOCATOR = /^config\/history\[(\d+)\]$/
 const ORPHAN_LOCATOR = /^orphan\/(sha256:[0-9a-f]{64})$/
-const OBJECT_LOCATOR = /^([a-z0-9][a-z0-9./-]*)\/([A-Z][A-Za-z0-9]*)\/([a-z0-9-]+)\/([a-z0-9.-]+)$/
+const OBJECT_LOCATOR = /^([a-z0-9][a-z0-9./-]*)\/([A-Z][A-Za-z0-9]*)\/(_cluster|[a-z0-9-]+)\/([a-z0-9.-]+)$/
+const DEPLOYED_PAYLOAD_LOCATOR = /^objects\/([0-9a-zA-Z._-]+)\/(\d+)\.json$/
+const RUNTIME_OBSERVATION_LOCATOR = /^observations\/([0-9a-zA-Z._-]+\.txt)$/
+const ARTIFACT_FILE_LOCATOR = /^artifact\/(.+)$/
 const MAX_OBSERVED_BYTES = 512
 // Bounded for the same reason every other loop in this subsystem is.
 const MAX_OBJECT_SCAN = 4096
@@ -79,10 +82,11 @@ export async function resolveEvidenceLocator(directory, locator) {
         } catch {
           break
         }
+        const objectNamespace = parsed?.metadata?.namespace ?? '_cluster'
         if (
           parsed?.apiVersion === apiVersion
           && parsed?.kind === kind
-          && parsed?.metadata?.namespace === namespace
+          && objectNamespace === namespace
           && parsed?.metadata?.name === name
         ) {
           return {
@@ -94,6 +98,36 @@ export async function resolveEvidenceLocator(directory, locator) {
       }
     }
     return { kind: 'object', payload_path: null, bytes: null }
+  }
+
+  const deployedPayload = DEPLOYED_PAYLOAD_LOCATOR.exec(locator)
+  if (deployedPayload) {
+    const path = `payload/${locator}`
+    try {
+      return { kind: 'object', payload_path: path, bytes: await readEvidencePayloadFile(directory, path) }
+    } catch {
+      return { kind: 'object', payload_path: path, bytes: null }
+    }
+  }
+
+  const observation = RUNTIME_OBSERVATION_LOCATOR.exec(locator)
+  if (observation) {
+    const path = `payload/${locator}`
+    try {
+      return { kind: 'observation', payload_path: path, bytes: await readEvidencePayloadFile(directory, path) }
+    } catch {
+      return { kind: 'observation', payload_path: path, bytes: null }
+    }
+  }
+
+  const artifactFile = ARTIFACT_FILE_LOCATOR.exec(locator)
+  if (artifactFile) {
+    const path = `payload/${artifactFile[1]}`
+    try {
+      return { kind: 'artifact-entry', payload_path: path, bytes: await readEvidencePayloadFile(directory, path) }
+    } catch {
+      return { kind: 'artifact-entry', payload_path: path, bytes: null }
+    }
   }
 
   return { kind: 'unknown', payload_path: null, bytes: null }

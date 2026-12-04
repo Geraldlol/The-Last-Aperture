@@ -1,22 +1,24 @@
 // Standalone passive checker. Do not load the campaign runtime or target modules.
 import { isAbsolute } from 'node:path'
-import { checkJavaScriptSource, SOURCE_CHECK_VERSION } from './lib/source-check.mjs'
-import { readSourceCheckInputs } from './lib/source-check-input.mjs'
+import { checkSource, SOURCE_CHECK_VERSION } from './lib/source-check.mjs'
+import { readSourceCheckInputs, SOURCE_CHECK_INPUT_LIMITS } from './lib/source-check-input.mjs'
 import { assertNoRemoteFilesystemArguments } from './lib/filesystem-endpoint.mjs'
 import { compareCanonicalStrings } from './lib/canonical-order.mjs'
 import { isMainModule } from './lib/main-module.mjs'
 import { terminalSafeText } from './lib/terminal-text.mjs'
 
-const USAGE = 'node scripts/source-check.mjs --root <absolute-local-directory> --file <relative.js> [--file <relative.js> ...] [--json]'
+const USAGE = 'node scripts/source-check.mjs --root <absolute-local-directory> (--file <relative-path> | --dir <relative-dir>) [...] [--json]'
+const MAX_CLI_ARGS = (SOURCE_CHECK_INPUT_LIMITS.max_files * 2) + 3
 
 export function parseSourceCheckArguments(args) {
-  if (!Array.isArray(args) || args.length > 203 || args.some((arg) => typeof arg !== 'string' || arg.length > 4096)) {
+  if (!Array.isArray(args) || args.length > MAX_CLI_ARGS || args.some((arg) => typeof arg !== 'string' || arg.length > 4096)) {
     throw new Error('invalid source-check arguments')
   }
   assertNoRemoteFilesystemArguments(args)
   let root
   let json = false
   const files = []
+  const dirs = []
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]
     if (arg === '--json' && !json) json = true
@@ -24,17 +26,26 @@ export function parseSourceCheckArguments(args) {
       root = args[++index]
     } else if (arg === '--file' && args[index + 1] && !args[index + 1].startsWith('--')) {
       files.push(args[++index])
+    } else if (arg === '--dir' && args[index + 1] && !args[index + 1].startsWith('--')) {
+      dirs.push(args[++index])
     } else throw new Error('invalid source-check arguments')
   }
-  if (!root || !isAbsolute(root) || files.length === 0) throw new Error('explicit source-check scope required')
-  return { root, files, json }
+  if (!root || !isAbsolute(root) || (files.length === 0 && dirs.length === 0)) {
+    throw new Error('explicit source-check scope required')
+  }
+  return {
+    root,
+    files,
+    ...(dirs.length > 0 ? { dirs } : {}),
+    json,
+  }
 }
 
-export async function inspectSourcePatterns({ root, files }) {
-  const inputs = await readSourceCheckInputs({ root, files })
+export async function inspectSourcePatterns({ root, files = [], dirs }) {
+  const inputs = await readSourceCheckInputs({ root, files, ...(dirs !== undefined ? { dirs } : {}) })
   const results = inputs.map((input) => input.gap ? {
     path: input.path, source_sha256: null, status: 'NOT_ASSESSED', observations: [], gaps: [input.gap],
-  } : checkJavaScriptSource(input)).sort((left, right) => compareCanonicalStrings(left.path, right.path))
+  } : checkSource(input)).sort((left, right) => compareCanonicalStrings(left.path, right.path))
   return {
     schema_version: '1.0.0',
     kind: 'red-team-audit/source-check',
@@ -53,7 +64,7 @@ export async function inspectSourcePatterns({ root, files }) {
     },
     files: results,
     limitations: [
-      'Only two literal Node TLS configuration patterns are checked in the explicitly requested JavaScript files.',
+      'Only two literal Node TLS configuration patterns are checked in the explicitly requested JavaScript and TypeScript files.',
       'CHECKED means these narrow syntax checks completed, not that a file or repository is secure. Runtime reachability and exploitability are not assessed.',
       'No target imports, execution, dependency resolution, network requests, patches, retests, or audit-bundle mutations are performed.',
       'Repair guidance is a review requirement, not an applied change or independently verified fix.',

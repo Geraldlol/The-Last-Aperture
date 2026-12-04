@@ -1366,7 +1366,7 @@ function emptyProjection() {
   }
 }
 
-function durableActionStopReason(action) {
+function durableActionStopReason(action, { continueOnAuthStatus = false } = {}) {
   const phases = action.action_kind === 'mutate'
     ? [
         'CREDENTIAL_PREFLIGHT',
@@ -1380,7 +1380,7 @@ function durableActionStopReason(action) {
   for (const phase of phases) {
     const outcome = action.phase_outcomes[phase]
     if (outcome?.outcome !== 'SETTLED') continue
-    const reason = httpAuthedResponseStopReason(outcome.status)
+    const reason = httpAuthedResponseStopReason(outcome.status, { continueOnAuthStatus })
     if (
       reason !== null
       && action.handled_response_stop?.phase === phase
@@ -1910,6 +1910,7 @@ export class HttpAuthedCampaignLedger {
     this.authorizationNonclaim = evidence.authorizationNonclaim
     this.operatorId = exactIdentifier(options.operatorId, 'campaign operator')
     this.initialize = options.initialize === true
+    this.continueOnAuthStatus = options.continueOnAuthStatus === true
     this.limits = normalizeLimits(options.limits)
     this.trustedHead = normalizeTrustedHead(options.trustedHead)
     this._clock = options.now ?? (() => new Date())
@@ -2128,7 +2129,9 @@ export class HttpAuthedCampaignLedger {
     if (!this._projection.stopped) {
       const stopCause = actions
         .sort((left, right) => left.action_sequence - right.action_sequence)
-        .map((action) => durableActionStopReason(action))
+        .map((action) => durableActionStopReason(action, {
+          continueOnAuthStatus: this.continueOnAuthStatus,
+        }))
         .find((reasonCode) => reasonCode !== null)
       if (stopCause !== undefined) {
         await this._append({ type: 'CAMPAIGN_STOPPED', reason_code: stopCause })

@@ -24,6 +24,7 @@ const FETCH_FORBIDDEN_METHODS = new Set(['CONNECT', 'TRACE', 'TRACK'])
 const TUNNEL_METHODS = new Set(['CONNECT'])
 const AMBIGUOUS_PATH_ENCODING = /(?:\\|%(?:25)*(?:2e|2f|5c))/i
 const SYNTHETIC_PERSISTED_VALUE = /^SYNTHETIC_[A-Z0-9_-]{4,128}$/
+const SAFE_QUERY_VALUE = /^[A-Za-z0-9._~:@!$&'()*+,;=-]{1,256}$/
 const OPEN_READ_ONLY_NO_FOLLOW = fsConstants.O_RDONLY
   | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0)
 
@@ -123,8 +124,17 @@ function parseExactTimestamp(value, label) {
   return timestamp
 }
 
-function assertSyntheticQueryValues(parsed, label) {
+function assertSyntheticQueryValues(parsed, label, allowQueryValues = false) {
   for (const value of parsed.searchParams.values()) {
+    if (allowQueryValues === true) {
+      if (!SAFE_QUERY_VALUE.test(value)) {
+        throw contractError(
+          'HTTP_AUTHED_QUERY_VALUE_INVALID',
+          `${label} query values must be bounded printable RFC 3986 query values`,
+        )
+      }
+      continue
+    }
     if (!SYNTHETIC_PERSISTED_VALUE.test(value)) {
       throw contractError(
         'HTTP_AUTHED_QUERY_VALUE_NOT_SYNTHETIC',
@@ -134,7 +144,7 @@ function assertSyntheticQueryValues(parsed, label) {
   }
 }
 
-function assertUnderOrigin(url, originUrl, label) {
+function assertUnderOrigin(url, originUrl, label, allowQueryValues = false) {
   let parsed
   try {
     parsed = new URL(url)
@@ -164,7 +174,7 @@ function assertUnderOrigin(url, originUrl, label) {
       `${label} must be an HTTPS URL under the sealed origin ${originUrl.origin}`,
     )
   }
-  assertSyntheticQueryValues(parsed, label)
+  assertSyntheticQueryValues(parsed, label, allowQueryValues)
 }
 
 function assertCanonicalPathValue(value, label) {
@@ -215,7 +225,7 @@ function assertDeclaredRequestScope(scope, request, label) {
       `${label} must not contain a URL fragment`,
     )
   }
-  assertSyntheticQueryValues(url, label)
+  assertSyntheticQueryValues(url, label, scope.allow_query_values === true)
   if (!authorizedScope.origins.includes(url.origin)) {
     throw contractError(
       'HTTP_AUTHED_AUTHORIZATION_ORIGIN_OUT_OF_SCOPE',
@@ -365,6 +375,18 @@ function assertScopeSemantics(scope) {
         'discovery response bytes cannot exceed the sealed per-request response limit',
       )
     }
+    const discoveryAllowsQueryValues = scope.allow_query_values === true
+      || scope.discovery.allow_query_values === true
+    if (!discoveryAllowsQueryValues) {
+      for (const queryVal of Object.values(scope.discovery.synthetic_query_values ?? {})) {
+        if (!SYNTHETIC_PERSISTED_VALUE.test(queryVal)) {
+          throw contractError(
+            'HTTP_AUTHED_QUERY_VALUE_NOT_SYNTHETIC',
+            'discovery synthetic_query_values must use explicit SYNTHETIC_ identifiers unless allow_query_values is enabled',
+          )
+        }
+      }
+    }
   }
 
   if (isHttpAuthedRuntimeAuthorizationMode(scope.authorization.mode)) {
@@ -478,6 +500,7 @@ function assertScopeSemantics(scope) {
       )
     }
   }
+  const allowQueryValues = scope.allow_query_values === true
   scope.requests.forEach((action, index) => {
     if (action.sequence !== index + 1) {
       throw contractError(
@@ -485,15 +508,16 @@ function assertScopeSemantics(scope) {
         'action sequence numbers must be contiguous starting at 1',
       )
     }
-    assertUnderOrigin(action.url, originUrl, `requests[${index}].url`)
+    assertUnderOrigin(action.url, originUrl, `requests[${index}].url`, allowQueryValues)
     if (action.kind === 'mutate') {
-      assertUnderOrigin(action.before_read.url, originUrl, `requests[${index}].before_read.url`)
-      assertUnderOrigin(action.after_read.url, originUrl, `requests[${index}].after_read.url`)
-      assertUnderOrigin(action.rollback.url, originUrl, `requests[${index}].rollback.url`)
+      assertUnderOrigin(action.before_read.url, originUrl, `requests[${index}].before_read.url`, allowQueryValues)
+      assertUnderOrigin(action.after_read.url, originUrl, `requests[${index}].after_read.url`, allowQueryValues)
+      assertUnderOrigin(action.rollback.url, originUrl, `requests[${index}].rollback.url`, allowQueryValues)
       assertUnderOrigin(
         action.rollback.verification_read.url,
         originUrl,
         `requests[${index}].rollback.verification_read.url`,
+        allowQueryValues,
       )
     }
   })
@@ -519,8 +543,9 @@ function assertHttpAuthedCandidateWithinScope({ scope, action }) {
     )
   }
   assertSchema(validateActionSchema, action, 'http-authed runtime candidate')
+  const allowQueryValues = scope.allow_query_values === true
   const originUrl = new URL(scope.target.origin)
-  assertUnderOrigin(action.url, originUrl, 'runtime candidate url')
+  assertUnderOrigin(action.url, originUrl, 'runtime candidate url', allowQueryValues)
   assertDeclaredRequestScope(scope, action, 'runtime candidate')
   if (requiresMutationPermission(action) && scope.authorization.permissions.mutation !== true) {
     throw contractError(
@@ -530,13 +555,14 @@ function assertHttpAuthedCandidateWithinScope({ scope, action }) {
   }
   if (action.kind === 'mutate') {
     assertMutationSemantics(action, 'runtime candidate')
-    assertUnderOrigin(action.before_read.url, originUrl, 'runtime candidate before_read url')
-    assertUnderOrigin(action.after_read.url, originUrl, 'runtime candidate after_read url')
-    assertUnderOrigin(action.rollback.url, originUrl, 'runtime candidate rollback url')
+    assertUnderOrigin(action.before_read.url, originUrl, 'runtime candidate before_read url', allowQueryValues)
+    assertUnderOrigin(action.after_read.url, originUrl, 'runtime candidate after_read url', allowQueryValues)
+    assertUnderOrigin(action.rollback.url, originUrl, 'runtime candidate rollback url', allowQueryValues)
     assertUnderOrigin(
       action.rollback.verification_read.url,
       originUrl,
       'runtime candidate rollback.verification_read url',
+      allowQueryValues,
     )
     assertDeclaredRequestScope(scope, action.before_read, 'runtime candidate before_read')
     assertDeclaredRequestScope(scope, action.after_read, 'runtime candidate after_read')

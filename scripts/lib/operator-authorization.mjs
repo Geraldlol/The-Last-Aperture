@@ -33,7 +33,7 @@ const RECEIPT_FIELDS = Object.freeze([
 ])
 const SHA256_PATTERN = /^[a-f0-9]{64}$/
 const OPERATOR_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{2,159}$/
-const MAX_INGRESS_AGE_MS = 5 * 60 * 1000
+export const MAX_INGRESS_AGE_MS = 24 * 60 * 60 * 1000
 
 function canonical(value) {
   return stableJson(value, 0).trimEnd()
@@ -91,7 +91,7 @@ function expectedStatement(target) {
     : OPERATOR_CAMPAIGN_AUTHORIZATION_STATEMENT
 }
 
-function assertIngressTime(value, { now, notBefore, notAfter, fail }) {
+function assertIngressTime(value, { now, notBefore, notAfter, maxAgeMs = MAX_INGRESS_AGE_MS, fail }) {
   const current = now instanceof Date ? now.valueOf() : Date.parse(now)
   const declaredAt = Date.parse(value.declared_at)
   if (!Number.isFinite(current)) {
@@ -100,8 +100,11 @@ function assertIngressTime(value, { now, notBefore, notAfter, fail }) {
   if (declaredAt > current) {
     fail('TIME_FUTURE', 'operator authorization cannot be future-dated')
   }
-  if (current - declaredAt > MAX_INGRESS_AGE_MS) {
-    fail('TIME_STALE', 'operator authorization must be declared within five minutes of controller ingress')
+  if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) {
+    fail('TIME_INVALID', 'operator authorization maxAgeMs must be a positive finite duration')
+  }
+  if (current - declaredAt > maxAgeMs) {
+    fail('TIME_STALE', 'operator authorization must be declared within the allowed controller ingress window')
   }
   if (notBefore !== undefined && declaredAt < Date.parse(notBefore)) {
     fail('TIME_OUTSIDE_SCOPE', 'operator authorization predates the current scope window')
@@ -151,6 +154,7 @@ export function verifyBoundOperatorAuthorization({
   now,
   notBefore,
   notAfter,
+  maxAgeMs = MAX_INGRESS_AGE_MS,
   fail,
 }) {
   const receipt = verifyBoundOperatorAuthorizationRecord({
@@ -160,7 +164,7 @@ export function verifyBoundOperatorAuthorization({
     target,
     fail,
   })
-  assertIngressTime(value, { now, notBefore, notAfter, fail })
+  assertIngressTime(value, { now, notBefore, notAfter, maxAgeMs, fail })
   return receipt
 }
 
@@ -182,7 +186,13 @@ function canonicalHttpsUrl(value, fail) {
   return parsed.href
 }
 
-export function verifyPrePlanHttpsOperatorAuthorization({ value, targetUrl, now, fail }) {
+export function verifyPrePlanHttpsOperatorAuthorization({
+  value,
+  targetUrl,
+  now,
+  maxAgeMs = MAX_INGRESS_AGE_MS,
+  fail,
+}) {
   if (
     value !== null
     && typeof value === 'object'
@@ -204,7 +214,7 @@ export function verifyPrePlanHttpsOperatorAuthorization({ value, targetUrl, now,
   if (value.statement !== OPERATOR_HTTPS_AUTHORIZATION_STATEMENT) {
     fail('STATEMENT_INVALID', 'operator authorization must use the exact affirmative HTTPS-target statement')
   }
-  assertIngressTime(value, { now, fail })
+  assertIngressTime(value, { now, maxAgeMs, fail })
   const expectedUrl = canonicalHttpsUrl(targetUrl, fail)
   const authorizedUrl = canonicalHttpsUrl(value.target.url, fail)
   if (authorizedUrl !== expectedUrl) {

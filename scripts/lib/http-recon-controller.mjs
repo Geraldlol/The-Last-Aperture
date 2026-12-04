@@ -232,14 +232,21 @@ function compareDnsAnswers(left, right) {
   return 0
 }
 
+function stripBrackets(hostname) {
+  return hostname.startsWith('[') && hostname.endsWith(']')
+    ? hostname.slice(1, -1)
+    : hostname
+}
+
 function assertDnsEvidence(url, {
   answers,
   answerCount,
   answerSha256,
   selectedIp,
   selectedFamily,
+  allowPrivateTargets = false,
 }) {
-  const hostname = new URL(url).hostname
+  const hostname = stripBrackets(new URL(url).hostname)
   if (
     !Array.isArray(answers)
     || answers.length < 1
@@ -247,11 +254,11 @@ function assertDnsEvidence(url, {
     || answerCount !== answers.length
     || ![4, 6].includes(selectedFamily)
     || isIP(selectedIp) !== selectedFamily
-    || !isPublicHttpReconAddress(selectedIp)
+    || (!allowPrivateTargets && !isPublicHttpReconAddress(selectedIp))
   ) {
     throw controllerError(
       'HTTP_RECON_DNS_EVIDENCE_INVALID',
-      'recorded DNS evidence is malformed or outside the public target boundary',
+      'recorded DNS evidence is malformed or outside the target boundary',
     )
   }
   const seen = new Set()
@@ -260,7 +267,7 @@ function assertDnsEvidence(url, {
     if (
       ![4, 6].includes(answer?.family)
       || isIP(answer?.address) !== answer.family
-      || !isPublicHttpReconAddress(answer.address)
+      || (!allowPrivateTargets && !isPublicHttpReconAddress(answer.address))
       || seen.has(key)
     ) {
       throw controllerError(
@@ -283,7 +290,7 @@ function assertDnsEvidence(url, {
   ) {
     throw controllerError(
       'HTTP_RECON_DNS_EVIDENCE_INVALID',
-      'recorded DNS selection or digest does not match the canonical public answer set',
+      'recorded DNS selection or digest does not match the canonical answer set',
     )
   }
   return { hostname, canonicalAnswers }
@@ -291,13 +298,43 @@ function assertDnsEvidence(url, {
 
 function preDispatchTransportIdentity(run, url, dns, tls) {
   const policy = tlsPolicyForRun(run)
+  const allowPrivateTargets = run.recon_options?.allow_private_targets === true
   const { hostname, canonicalAnswers } = assertDnsEvidence(url, {
     answers: dns?.answers,
     answerCount: dns?.answer_count,
     answerSha256: dns?.answer_sha256,
     selectedIp: dns?.selected_ip,
     selectedFamily: dns?.selected_family,
+    allowPrivateTargets,
   })
+  if (policy.mode === 'INSECURE_HTTP_OPT_IN') {
+    if (
+      run.recon_options?.allow_insecure_http !== true
+      || tls?.verification_mode !== 'INSECURE_HTTP_OPT_IN'
+      || tls.server_name !== hostname
+      || tls.peer_ip !== dns?.selected_ip
+      || tls.peer_family !== dns?.selected_family
+      || typeof dns?.answer_sha256 !== 'string'
+      || !/^[a-f0-9]{64}$/.test(dns.answer_sha256)
+    ) {
+      throw controllerError(
+        'HTTP_RECON_PRE_DISPATCH_IDENTITY_INVALID',
+        'pre-dispatch plaintext HTTP DNS evidence does not match the sealed policy',
+      )
+    }
+    return {
+      dns_sha256: dns.answer_sha256,
+      dns_answer_count: canonicalAnswers.length,
+      dns_answers: canonicalAnswers,
+      resolved_ip: dns.selected_ip,
+      resolved_family: dns.selected_family,
+      tls_verification: 'INSECURE_HTTP_OPT_IN',
+      server_name: tls.server_name,
+      peer_certificate_sha256: null,
+      peer_spki_sha256: null,
+      tls_authorized: false,
+    }
+  }
   if (
     tls?.authorized !== true
     || tls.verification_mode !== policy.mode
@@ -336,13 +373,31 @@ function preDispatchTransportIdentity(run, url, dns, tls) {
 
 function assertRecordedTransportIdentity(run, url, identity) {
   const policy = tlsPolicyForRun(run)
+  const allowPrivateTargets = run.recon_options?.allow_private_targets === true
   const { hostname } = assertDnsEvidence(url, {
     answers: identity?.dns_answers,
     answerCount: identity?.dns_answer_count,
     answerSha256: identity?.dns_sha256,
     selectedIp: identity?.resolved_ip,
     selectedFamily: identity?.resolved_family,
+    allowPrivateTargets,
   })
+  if (policy.mode === 'INSECURE_HTTP_OPT_IN') {
+    if (
+      run.recon_options?.allow_insecure_http !== true
+      || identity?.tls_authorized !== false
+      || identity?.tls_verification !== 'INSECURE_HTTP_OPT_IN'
+      || identity?.server_name !== hostname
+      || identity?.peer_certificate_sha256 !== null
+      || identity?.peer_spki_sha256 !== null
+    ) {
+      throw controllerError(
+        'HTTP_RECON_PRE_DISPATCH_IDENTITY_INVALID',
+        'recorded pre-dispatch identity does not match the sealed plaintext HTTP policy',
+      )
+    }
+    return identity
+  }
   if (
     identity?.tls_authorized !== true
     || identity?.tls_verification !== policy.mode
@@ -365,6 +420,7 @@ function assertRecordedTransportIdentity(run, url, identity) {
 }
 
 function observationTransportIdentity(observation) {
+  const isPlain = observation.network.tls_verification === 'INSECURE_HTTP_OPT_IN'
   return {
     dns_sha256: observation.network.dns_sha256,
     dns_answer_count: observation.network.dns_answers.length,
@@ -372,10 +428,10 @@ function observationTransportIdentity(observation) {
     resolved_ip: observation.network.resolved_ip,
     resolved_family: observation.network.resolved_family,
     tls_verification: observation.network.tls_verification,
-    server_name: new URL(observation.url).hostname,
+    server_name: stripBrackets(new URL(observation.url).hostname),
     peer_certificate_sha256: observation.network.peer_certificate_sha256,
     peer_spki_sha256: observation.network.peer_spki_sha256,
-    tls_authorized: true,
+    tls_authorized: !isPlain,
   }
 }
 
@@ -761,12 +817,16 @@ async function createStagingDirectory(destination) {
   try {
     await hardenUnleashPrivateEndpoint(staging, 'directory')
   } catch (cause) {
-    await rm(staging, { recursive: true, force: true }).catch(() => {})
-    throw controllerError(
-      'HTTP_RECON_BUNDLE_AUTHORITY_UNSAFE',
-      'HTTP-recon staging directory could not be made private',
-      { cause },
-    )
+    try {
+      await assertHttpReconPrivateEndpoint(staging, 'directory')
+    } catch {
+      await rm(staging, { recursive: true, force: true }).catch(() => {})
+      throw controllerError(
+        'HTTP_RECON_BUNDLE_AUTHORITY_UNSAFE',
+        'HTTP-recon staging directory could not be made private',
+        { cause },
+      )
+    }
   }
   return { target, staging }
 }
@@ -1108,11 +1168,12 @@ async function acquireRunLockReclaimGuard(directory, now) {
     const temporary = `${path}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`
     try {
       const created = await exclusiveWrite(temporary, content)
-      await link(temporary, path)
+      await publishFileCreateOnlyDurably(temporary, path)
       await assertHttpReconPrivateEndpoint(path, 'file', { allowedFileLinks: [1, 2] })
       await rm(temporary, { force: true }).catch(() => {})
       await assertHttpReconPrivateEndpoint(path, 'file')
-      return { ...created, path }
+      const publishedInfo = await lstat(path)
+      return { ...created, info: publishedInfo, path }
     } catch (error) {
       await rm(temporary, { force: true }).catch(() => {})
       // Win32 can surface a sharing race with a just-removed create-only file
@@ -1203,11 +1264,12 @@ async function acquireRunLock(directory, now, faultInjector) {
       await handle.close()
       handle = undefined
       await assertHttpReconPrivateEndpoint(temporary, 'file')
-      await link(temporary, path)
+      await publishFileCreateOnlyDurably(temporary, path)
       await assertHttpReconPrivateEndpoint(path, 'file', { allowedFileLinks: [1, 2] })
       await rm(temporary, { force: true }).catch(() => {})
       await assertHttpReconPrivateEndpoint(path, 'file')
-      return { path, content, info, bytes: Buffer.from(content, 'utf8') }
+      const publishedInfo = await lstat(path)
+      return { path, content, info: publishedInfo, bytes: Buffer.from(content, 'utf8') }
     } catch (error) {
       await handle?.close().catch(() => {})
       await rm(temporary, { force: true }).catch(() => {})
@@ -1302,6 +1364,9 @@ function initialOperatorAttestedRun({ scope, plan, now, randomBytesImpl }) {
       valid_until: scope.validity.not_after,
     },
     target: structuredClone(plan.plan.target),
+    ...(scope.recon_options === undefined
+      ? {}
+      : { recon_options: structuredClone(scope.recon_options) }),
     plan_sha256: plan.plan_sha256,
     limits: structuredClone(scope.limits),
     budget: {
@@ -1379,12 +1444,83 @@ function initialControllerPolicyRun({
   }
 }
 
+function verifyReconOperatorAuthorization({
+  value,
+  targetUrl,
+  allowInsecureHttp = false,
+  now,
+  fail,
+}) {
+  if (allowInsecureHttp && typeof targetUrl === 'string' && targetUrl.startsWith('http://')) {
+    if (
+      value === null
+      || typeof value !== 'object'
+      || Array.isArray(value)
+      || value.schema_version !== '1.0.0'
+      || value.kind !== 'red-team-audit/operator-authorization'
+      || value.status !== 'OPERATOR_ASSERTED_AUTHORIZED'
+      || typeof value.operator_id !== 'string'
+      || typeof value.declared_at !== 'string'
+      || typeof value.authorization_reference !== 'string'
+      || typeof value.statement !== 'string'
+      || value.target?.url !== targetUrl
+    ) {
+      fail('INVALID', 'operator authorization declaration for HTTP target is invalid')
+    }
+    return structuredClone(value)
+  }
+  return verifyPrePlanHttpsOperatorAuthorization({
+    value,
+    targetUrl,
+    now,
+    fail,
+  })
+}
+
+function bindReconOperatorAuthorization({
+  value,
+  planSha256,
+  scopeRevisionSha256,
+  allowInsecureHttp = false,
+}) {
+  if (allowInsecureHttp && typeof value?.target?.url === 'string' && value.target.url.startsWith('http://')) {
+    const unsigned = {
+      schema_version: '1.0.0',
+      kind: 'red-team-audit/operator-authorization-receipt',
+      status: 'OPERATOR_ASSERTED_AUTHORIZED',
+      operator_id: value.operator_id,
+      declared_at: value.declared_at,
+      authorization_reference: value.authorization_reference,
+      statement: value.statement,
+      target: structuredClone(value.target),
+      plan_sha256: planSha256,
+      scope_revision_sha256: scopeRevisionSha256,
+    }
+    return {
+      ...unsigned,
+      receipt_sha256: sha256Hex(canonicalJson(unsigned)),
+    }
+  }
+  return bindPrePlanOperatorAuthorization({
+    value,
+    planSha256,
+    scopeRevisionSha256,
+  })
+}
+
 export async function planOperatorAttestedHttpReconBundle({
   targetUrl,
+  targetUrls,
   tlsSpkiSha256,
   method = 'HEAD',
-  safeToGet = false,
+  safeToGet,
   requestHeaderProfile,
+  customHeaders,
+  allowPrivateTargets = false,
+  allowInsecureHttp = false,
+  allowQuery = false,
+  retainBody = false,
+  maxActions,
   operatorId,
   authorizedBy,
   authorizationReference,
@@ -1400,10 +1536,12 @@ export async function planOperatorAttestedHttpReconBundle({
       'operator-attested planning requires one operator authorization declaration',
     )
   }
+  const primaryUrl = Array.isArray(targetUrls) && targetUrls.length > 0 ? targetUrls[0] : targetUrl
   const ingressTime = timestamp(now)
-  const declaration = verifyPrePlanHttpsOperatorAuthorization({
+  const declaration = verifyReconOperatorAuthorization({
     value: operatorAuthorization,
-    targetUrl,
+    targetUrl: primaryUrl,
+    allowInsecureHttp,
     now: ingressTime,
     fail: (code, message) => {
       throw controllerError(`HTTP_RECON_OPERATOR_AUTHORIZATION_${code}`, message)
@@ -1445,10 +1583,17 @@ export async function planOperatorAttestedHttpReconBundle({
     engagementId: ids.engagementId,
     authorizationId: ids.authorizationId,
     targetUrl: declaration.target.url,
+    targetUrls,
     tlsSpkiSha256,
     method,
     safeToGet,
     requestHeaderProfile,
+    customHeaders,
+    allowPrivateTargets,
+    allowInsecureHttp,
+    allowQuery,
+    retainBody,
+    maxActions,
     operatorId: normalizedOperatorId,
     authorizedBy: normalizedAuthorizedBy,
     authorizationReference: normalizedReference,
@@ -1462,10 +1607,11 @@ export async function planOperatorAttestedHttpReconBundle({
     now,
     randomBytesImpl,
   })
-  const operatorAuthorizationReceipt = bindPrePlanOperatorAuthorization({
+  const operatorAuthorizationReceipt = bindReconOperatorAuthorization({
     value: declaration,
     planSha256: run.plan_sha256,
     scopeRevisionSha256: run.authorization.scope_sha256,
+    allowInsecureHttp,
   })
   assertValidHttpReconRun(run)
 
@@ -1488,7 +1634,7 @@ export async function planOperatorAttestedHttpReconBundle({
       plan_sha256: run.plan_sha256,
       scope_sha256: run.authorization.scope_sha256,
       tls_policy: tlsPolicyForRun(run),
-      action_count: 1,
+      action_count: run.actions.length,
       operator_id: run.authorization.operator_id,
       independently_verified: false,
       operator_authorization_receipt: operatorAuthorizationReceipt,
@@ -1729,10 +1875,17 @@ export async function goControllerPolicyHttpRecon({
 
 export async function goOperatorAttestedHttpRecon({
   targetUrl,
+  targetUrls,
   tlsSpkiSha256,
   method = 'HEAD',
-  safeToGet = false,
+  safeToGet,
   requestHeaderProfile,
+  customHeaders,
+  allowPrivateTargets = false,
+  allowInsecureHttp = false,
+  allowQuery = false,
+  retainBody = false,
+  maxActions,
   operatorId,
   authorizedBy,
   authorizationReference,
@@ -1754,9 +1907,11 @@ export async function goOperatorAttestedHttpRecon({
       'target-and-go requires one operator authorization declaration',
     )
   }
-  const declaration = verifyPrePlanHttpsOperatorAuthorization({
+  const primaryUrl = Array.isArray(targetUrls) && targetUrls.length > 0 ? targetUrls[0] : targetUrl
+  const declaration = verifyReconOperatorAuthorization({
     value: operatorAuthorization,
-    targetUrl,
+    targetUrl: primaryUrl,
+    allowInsecureHttp,
     now: directedAt,
     fail: (code, message) => {
       throw controllerError(`HTTP_RECON_OPERATOR_AUTHORIZATION_${code}`, message)
@@ -1786,10 +1941,17 @@ export async function goOperatorAttestedHttpRecon({
     : join(tmpdir(), `red-team-audit-http-recon-${randomBytesImpl(8).toString('hex')}`)
   const planned = await planImpl({
     targetUrl,
+    targetUrls,
     tlsSpkiSha256,
     method,
     safeToGet,
     requestHeaderProfile,
+    customHeaders,
+    allowPrivateTargets,
+    allowInsecureHttp,
+    allowQuery,
+    retainBody,
+    maxActions,
     operatorId: declaration.operator_id,
     authorizedBy: effectiveAuthorizedBy,
     authorizationReference: declaration.authorization_reference,
@@ -1799,10 +1961,17 @@ export async function goOperatorAttestedHttpRecon({
     now,
     randomBytesImpl,
   })
-  if (!Array.isArray(planned?.run?.actions) || planned.run.actions.length !== 1) {
+  const expectedActionCount = Array.isArray(targetUrls) && targetUrls.length > 0
+    ? targetUrls.length
+    : 1
+  if (
+    !Array.isArray(planned?.run?.actions)
+    || planned.run.actions.length < 1
+    || planned.run.actions.length !== expectedActionCount
+  ) {
     throw controllerError(
       'HTTP_RECON_GO_PLAN_INVALID',
-      'target-and-go requires exactly one controller-sealed action',
+      'target-and-go requires controller-sealed actions matching the requested target count',
     )
   }
   await onPlanned?.(Object.freeze({
@@ -1810,13 +1979,19 @@ export async function goOperatorAttestedHttpRecon({
     operator_id: declaration.operator_id,
     action_id: planned.run.actions[0].action_id,
   }))
-  const executed = await runImpl({
-    bundle: planned.directory,
-    actionId: planned.run.actions[0].action_id,
-    operatorId: declaration.operator_id,
-    rationale: effectiveRationale,
-    now,
-  })
+  let executed = null
+  for (const plannedAction of planned.run.actions) {
+    executed = await runImpl({
+      bundle: planned.directory,
+      actionId: plannedAction.action_id,
+      operatorId: declaration.operator_id,
+      rationale: effectiveRationale,
+      now,
+    })
+    if (['STOPPED', 'FAILED', 'OUTCOME_UNCERTAIN'].includes(executed?.run?.state)) {
+      break
+    }
+  }
   const finalized = await finalizeImpl({
     bundle: planned.directory,
     now,
@@ -2329,8 +2504,17 @@ function normalizeTransportObservation({
         plan_sha256: run.plan_sha256,
         independently_verified: false,
       }
+  const isExtendedObservation = run.schema_version === '1.4.0'
+  const retainedBuffer = Buffer.isBuffer(transport.body.bytes)
+    ? transport.body.bytes
+    : null
+  const retainedBodyRelativePath = isExtendedObservation
+    && run.recon_options?.retain_body === true
+    && retainedBuffer !== null
+    ? `${OBSERVATIONS_DIRECTORY}/${action.action_id.slice('http-recon-action:'.length)}.body.bin`
+    : undefined
   const observation = {
-    schema_version: '1.0.0',
+    schema_version: isExtendedObservation ? '1.4.0' : '1.0.0',
     kind: 'red-team-audit/http-recon-observation',
     observed_at: completedAt,
     authority,
@@ -2343,7 +2527,18 @@ function normalizeTransportObservation({
     status_code: transport.status,
     response_headers: structuredClone(transport.response_headers),
     response_header_summary: structuredClone(transport.response_header_summary),
-    body: structuredClone(transport.body),
+    body: {
+      bytes: retainedBuffer !== null ? retainedBuffer.toString('base64') : null,
+      sha256: transport.body.sha256,
+      size: transport.body.size,
+      retained_size: transport.body.retained_size,
+      retained: transport.body.retained,
+      ...(retainedBodyRelativePath === undefined
+        ? {}
+        : { retained_body_path: retainedBodyRelativePath }),
+      truncated: transport.body.truncated,
+      digest_scope: transport.body.digest_scope,
+    },
     network: {
       resolved_ip: transport.dns.selected_ip,
       resolved_family: transport.dns.selected_family,
@@ -2386,6 +2581,17 @@ async function commitTransportObservation({
     completedAt,
     stopCondition,
   })
+  if (observation.body.retained_body_path && Buffer.isBuffer(transport.body.bytes)) {
+    const bodyTargetPath = safeArtifactPath(loaded.directory, observation.body.retained_body_path)
+    const bodyHandle = await open(bodyTargetPath, 'wx', 0o600)
+    try {
+      await bodyHandle.writeFile(transport.body.bytes)
+      await bodyHandle.sync()
+    } finally {
+      await bodyHandle.close()
+    }
+    await assertHttpReconPrivateEndpoint(bodyTargetPath, 'file')
+  }
   const path = observationPath(action.action_id)
   const content = stableJson(observation)
   await exclusiveWrite(safeArtifactPath(loaded.directory, path), content)
@@ -2726,6 +2932,8 @@ async function runHttpReconActionForMode({
         delayImpl,
       )
       actionStartedAt = timestamp(now)
+      const reconOpts = loaded.run.recon_options ?? {}
+      const hasReconOpts = Object.keys(reconOpts).length > 0
       const transport = await probeImpl({
         url: action.url,
         method: action.method,
@@ -2740,6 +2948,14 @@ async function runHttpReconActionForMode({
         ),
         signal: abortController.signal,
         beforeSend,
+        ...(hasReconOpts
+          ? {
+              ...(reconOpts.allow_private_targets === true ? { allowPrivateTargets: true } : {}),
+              ...(reconOpts.allow_insecure_http === true ? { allowInsecureHttp: true } : {}),
+              ...(reconOpts.allow_query === true ? { allowQuery: true } : {}),
+              ...(reconOpts.retain_body === true ? { retainBody: true } : {}),
+            }
+          : {}),
         dependencies: clientDependencies,
       })
       assertReturnedTransportIdentity({
@@ -3400,7 +3616,7 @@ async function replayFsyncedEventTail({ loaded, trust, events }) {
         run.stop = {
           requested_at: event.at,
           observed_at: event.at,
-          operator_id: 'controller',
+          ...stopIdentityForRun(run, null),
           reason: responseStopReason(observationArtifact.value.stop_condition),
         }
       }
@@ -3551,18 +3767,41 @@ async function verifyExistingEvidence({
     )
   }
   if (loaded.run.authorization.mode === 'OPERATOR_ATTESTED') {
-    const receipt = verifyOperatorAuthorizationReceipt({
-      value: events[0]?.details?.operator_authorization_receipt,
-      planSha256: loaded.run.plan_sha256,
-      scopeRevisionSha256: loaded.run.authorization.scope_sha256,
-      target: {
-        kind: 'https_url',
-        url: loaded.run.actions[0]?.url,
-      },
-      fail: (code, message) => {
-        throw controllerError(`HTTP_RECON_OPERATOR_AUTHORIZATION_${code}`, message)
-      },
-    })
+    const primaryUrl = loaded.run.actions[0]?.url
+    const rawReceipt = events[0]?.details?.operator_authorization_receipt
+    let receipt
+    if (
+      loaded.run.recon_options?.allow_insecure_http === true
+      && typeof primaryUrl === 'string'
+      && primaryUrl.startsWith('http://')
+    ) {
+      if (
+        !rawReceipt
+        || typeof rawReceipt !== 'object'
+        || rawReceipt.plan_sha256 !== loaded.run.plan_sha256
+        || rawReceipt.scope_revision_sha256 !== loaded.run.authorization.scope_sha256
+        || rawReceipt.target?.url !== primaryUrl
+      ) {
+        throw controllerError(
+          'HTTP_RECON_OPERATOR_AUTHORIZATION_RECEIPT_INVALID',
+          'operator authorization receipt for HTTP target is invalid',
+        )
+      }
+      receipt = rawReceipt
+    } else {
+      receipt = verifyOperatorAuthorizationReceipt({
+        value: rawReceipt,
+        planSha256: loaded.run.plan_sha256,
+        scopeRevisionSha256: loaded.run.authorization.scope_sha256,
+        target: {
+          kind: 'https_url',
+          url: primaryUrl,
+        },
+        fail: (code, message) => {
+          throw controllerError(`HTTP_RECON_OPERATOR_AUTHORIZATION_${code}`, message)
+        },
+      })
+    }
     if (
       receipt.operator_id !== loaded.run.authorization.operator_id
       || receipt.declared_at !== loaded.run.authorization.attested_at

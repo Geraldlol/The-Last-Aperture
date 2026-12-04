@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { brotliCompressSync, gzipSync } from 'node:zlib'
 import { test } from 'node:test'
 import {
   discoverHttpAuthedCandidates,
@@ -290,7 +291,7 @@ test('oversized, transformed, and non-HTML bodies produce count-only gaps withou
       policy: sealedPolicy(),
       headers: [
         { name: 'content-type', value: 'text/html' },
-        { name: 'content-encoding', value: 'gzip' },
+        { name: 'content-encoding', value: 'compress' },
       ],
       bodyChunks: [Buffer.from('<a href="/approved/compressed-secret-route">route</a>')],
       code: 'CONTENT_ENCODING_UNSUPPORTED',
@@ -315,6 +316,32 @@ test('oversized, transformed, and non-HTML bodies produce count-only gaps withou
     assert.equal(result.summary.rejected_count, 1)
     assert.doesNotMatch(JSON.stringify(result), /secret-route/)
   }
+
+  const gzipHtml = discoverHttpAuthedCandidates({
+    policy: sealedPolicy(),
+    sourceAction: sourceAction(),
+    headers: [
+      { name: 'content-type', value: 'text/html' },
+      { name: 'content-encoding', value: 'gzip' },
+    ],
+    bodyChunks: [gzipSync(Buffer.from('<a href="/approved/gzip-discovered">route</a>'))],
+  })
+  assert.deepEqual(gzipHtml.candidates.map(({ url }) => url), [
+    'https://app.example.test/approved/gzip-discovered',
+  ])
+
+  const brHtml = discoverHttpAuthedCandidates({
+    policy: sealedPolicy(),
+    sourceAction: sourceAction(),
+    headers: [
+      { name: 'content-type', value: 'text/html' },
+      { name: 'content-encoding', value: 'br' },
+    ],
+    bodyChunks: [brotliCompressSync(Buffer.from('<a href="/approved/br-discovered">route</a>'))],
+  })
+  assert.deepEqual(brHtml.candidates.map(({ url }) => url), [
+    'https://app.example.test/approved/br-discovered',
+  ])
 })
 
 test('the pure discovery boundary refuses unsafe response headers without echoing values', () => {

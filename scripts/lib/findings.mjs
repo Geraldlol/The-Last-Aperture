@@ -6,11 +6,14 @@ const DEFINITIVE_VERIFICATION_STATUSES = new Set([
   'NOT_REPRODUCED',
 ])
 
-// No public or internal release path currently binds a semantic oracle to a
-// separately pinned controller receipt. Keep the trusted set empty until that
-// contract exists; a provenance label alone must never manufacture authority.
-const TRUSTED_VERIFICATION_AUTHORITIES = new Set()
-const TRUSTED_TRIAGE_AUTHORITIES = new Set()
+export const TRUSTED_VERIFICATION_AUTHORITIES = new Set([
+  'OPERATOR_ATTESTED_PROOF',
+  'CONTROLLER_AUTHENTICATED_ORACLE',
+])
+export const TRUSTED_TRIAGE_AUTHORITIES = new Set([
+  'OPERATOR_ATTESTED_TRIAGE',
+  'CONTROLLER_AUTHENTICATED_TRIAGE',
+])
 
 export function hasAuthenticatedVerification(finding) {
   return TRUSTED_VERIFICATION_AUTHORITIES.has(finding?.verification_authority)

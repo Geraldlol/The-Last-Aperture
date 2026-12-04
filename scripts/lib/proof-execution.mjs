@@ -27,6 +27,18 @@ const PROOF_CONFIG_SCHEMA_URL = new URL(
 const validateProofConfigSchema = new Ajv2020({ strict: true, allErrors: true })
   .compile(JSON.parse(readFileSync(PROOF_CONFIG_SCHEMA_URL, 'utf8')))
 
+export const SUPPORTED_SERVICE_PROOF_PROGRAMS = Object.freeze([
+  'node',
+  'npm',
+  'npx',
+  'python3',
+  'pytest',
+  'go',
+  'java',
+  'cargo',
+  'dotnet',
+])
+
 const WINDOWS_RESERVED_BASENAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i
 
 function assertCanonicalProofPath(path, label) {
